@@ -16,7 +16,7 @@ import { getRequestHeaders, chat_metadata } from "../../../../../script.js";
 import { getContext } from "../../../../extensions.js";
 import { textgen_types, textgenerationwebui_settings } from "../../../../textgen-settings.js";
 import { getSetting } from "../settings.js";
-import { getEntries } from "../data/storage.js";
+import { getEntries, captureChatPersistenceTarget, persistChatDataVerified } from "../data/storage.js";
 import { setEntryVectorHash } from "../data/entries.js";
 
 export const VECTOR_REQUEST_TIMEOUT_MS = 20000;
@@ -263,6 +263,49 @@ function getEmbeddingSettings() {
     };
 }
 
+// Serialize native vector mutations, including the embedding metadata receipt,
+// by collection. Do not hold the durable metadata transaction lane while waiting
+// for a vector operation: Undo may itself be awaiting an earlier save receipt.
+const vectorMutationTails = new Map();
+function withVectorMutation(collectionId, task) {
+    const previous = vectorMutationTails.get(collectionId) || Promise.resolve();
+    const run = previous.catch(() => {}).then(task);
+    const tail = run.catch(() => {}).finally(() => {
+        if (vectorMutationTails.get(collectionId) === tail) vectorMutationTails.delete(collectionId);
+    });
+    vectorMutationTails.set(collectionId, tail);
+    return run;
+}
+
+function providerScope(settings) {
+    return JSON.stringify([settings, getVectorsRequestBody(settings),
+        settings.source === 'koboldcpp' ? getKoboldCppServer(settings) : null]);
+}
+
+/** Capture destination identity, never a permanent ownership snapshot. */
+export function captureVectorDeletionContext() {
+    const collectionId = getCollectionId();
+    const ctx = getContext();
+    if (!collectionId || !ctx?.chatId) return null;
+    const settings = structuredClone(getEmbeddingSettings());
+    return {
+        collectionId, chatId: ctx.chatId, groupId: ctx.groupId ?? null,
+        characterId: ctx.characterId ?? null,
+        integrity: chat_metadata?.integrity || null,
+        settings, scope: providerScope(settings),
+    };
+}
+
+function isCurrentVectorDestination(target) {
+    const ctx = getContext();
+    return !!target && ctx?.chatId === target.chatId
+        && (ctx.groupId ?? null) === target.groupId
+        && (ctx.characterId ?? null) === target.characterId
+        && (chat_metadata?.integrity || null) === target.integrity
+        && getCollectionId() === target.collectionId
+        && providerScope(getEmbeddingSettings()) === target.scope;
+}
+
 // ─── Public API ───────────────────────────────────────────
 
 /**
@@ -272,82 +315,80 @@ function getEmbeddingSettings() {
  */
 export async function embedEntry(entry) {
     const assertChat = captureChatGuard();
-    const collectionId = getCollectionId();
-    if (!collectionId) return false;
-
+    const target = captureVectorDeletionContext();
+    if (!target) return false;
     const text = getEmbeddingText(entry);
-    if (!text || text.trim().length < 3) {
-        console.warn(`[ML] Embedder: entry ${entry.id} has no embeddable text — skipping`);
-        return false;
-    }
+    if (!text || text.trim().length < 3) return false;
     const hash = hashText(text);
-    const settings = getEmbeddingSettings();
-
     try {
-        const body = {
-            ...await prepareVectorRequestFields(settings, [text]),
-            collectionId,
-            items: [{ hash, text }],
-            source: settings.source,
-        };
-
-        const response = await vectorFetch('/api/vector/insert', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(body),
+        const persistenceTarget = captureChatPersistenceTarget();
+        return await withVectorMutation(target.collectionId, async () => {
+            assertChat();
+            if (!isCurrentVectorDestination(target)) return false;
+            const original = getEntries()[entry.id];
+            if (!original || getEmbeddingText(original) !== text) return false;
+            const fields = await prepareVectorRequestFields(target.settings, [text]);
+            assertChat();
+            if (!isCurrentVectorDestination(target) || getEntries()[entry.id] !== original
+                || getEmbeddingText(original) !== text) return false;
+            const response = await vectorFetch('/api/vector/insert', {
+                method: 'POST', headers: getRequestHeaders(),
+                body: JSON.stringify({ ...fields, collectionId: target.collectionId,
+                    items: [{ hash, text }], source: target.settings.source }),
+            });
+            if (!response.ok) return false;
+            assertChat();
+            if (!isCurrentVectorDestination(target) || getEntries()[entry.id] !== original
+                || getEmbeddingText(original) !== text) return false;
+            setEntryVectorHash(entry.id, hash);
+            // Dispatch an immediate exact-chat save rather than relying on the
+            // debounced CRUD save, which can be lost on rapid navigation.
+            // A failed readback is not grounds for a compensating save.
+            await persistChatDataVerified(persistenceTarget, persisted => {
+                const saved = persisted?.entries?.[entry.id];
+                return !!saved && saved.vectorHash === hash && getEmbeddingText(saved) === text;
+            });
+            return true;
         });
-
-        if (!response.ok) {
-            console.warn(`[ML] Embedder: insert failed for entry ${entry.id} — ${response.status}`);
-            return false;
-        }
-
-        assertChat();
-        const current = getEntries()[entry.id];
-        if (!current || getEmbeddingText(current) !== text) return false;
-        setEntryVectorHash(entry.id, hash);
-        console.log(`[ML] Embedder: entry ${entry.id} embedded into collection "${collectionId}" (hash: ${hash})`);
-        return true;
     } catch (err) {
-        console.error(`[ML] Embedder: insert error for entry ${entry.id}:`, err);
+        console.warn(`[ML] Embedder: insertion/metadata not verified for ${entry.id}:`, err);
         return false;
     }
 }
 
-/**
- * Delete an entry's vector from the collection.
- * @param {object} entry
- * @returns {Promise<boolean>}
- */
-export async function deleteEntryVector(entry) {
-    const collectionId = getCollectionId();
-    if (!collectionId || !entry.vectorHash) return false;
-
-    const settings = getEmbeddingSettings();
-
+/** Delete only with current, authoritative ownership in the initiating chat. */
+export async function deleteEntryVector(entry, deletionContext = null) {
+    const target = deletionContext || captureVectorDeletionContext();
+    if (!target || !entry.vectorHash) return false;
+    const targetHash = Number(entry.vectorHash);
     try {
-        const body = {
-            ...await prepareVectorRequestFields(settings, []),
-            collectionId,
-            hashes: [entry.vectorHash],
-            source: settings.source,
-        };
-
-        const response = await vectorFetch('/api/vector/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(body),
+        return await withVectorMutation(target.collectionId, async () => {
+            // An inactive or differently scoped chat has no authoritative live
+            // owner set available here. Leave an orphan rather than delete a
+            // potentially valid vector. A reopened initiating chat is eligible.
+            if (!isCurrentVectorDestination(target)) return false;
+            const fields = await prepareVectorRequestFields(target.settings, []);
+            if (!isCurrentVectorDestination(target)) return false;
+            // Resolve ownership AFTER all async provider preparation, against
+            // the current namespace (including after a complete chat reopen).
+            const owners = Object.values(getEntries() || {}).filter(candidate => {
+                if (candidate === entry && !deletionContext) return false;
+                if (Number(candidate?.vectorHash) === targetHash) return true;
+                // A failed/unfinished hash metadata save can leave a valid
+                // memory with the same embeddable text but no recorded hash.
+                const text = getEmbeddingText(candidate);
+                return text.trim().length >= 3 && hashText(text) === targetHash;
+            });
+            if (owners.length) return true;
+            const response = await vectorFetch('/api/vector/delete', {
+                method: 'POST', headers: getRequestHeaders(),
+                body: JSON.stringify({ ...fields, collectionId: target.collectionId,
+                    hashes: [entry.vectorHash], source: target.settings.source }),
+            });
+            return response.ok;
         });
-
-        if (!response.ok) {
-            console.warn(`[ML] Embedder: delete failed for entry ${entry.id} — ${response.status}`);
-            return false;
-        }
-
-        console.log(`[ML] Embedder: vector deleted for entry ${entry.id}`);
-        return true;
     } catch (err) {
-        console.error(`[ML] Embedder: delete error for entry ${entry.id}:`, err);
+        console.warn(`[ML] Embedder: vector cleanup deferred for ${entry.id}:`, err);
         return false;
     }
 }

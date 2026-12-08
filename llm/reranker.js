@@ -1,33 +1,30 @@
 /**
- * llm/reranker.js — optional second-pass LLM ranking for vector recall
+ * llm/reranker.js — optional second-stage relevance ranking for memory recall
  *
- * Vector search is fast and broad, but embedding similarity can confuse nearby
- * themes. The reranker runs only after vector/lexical candidates already exist,
- * uses the Keyword sidecar LLM profile, and returns a reordered candidate list.
- * It is intentionally optional because it adds one extra LLM call on turns where
- * there are more candidates than Memory Loom can inject.
+ * This is a real reranker service integration, independent from Memory Loom's
+ * generation LLM connections and embedding provider. Supported API shapes:
+ *   - compatible: vLLM / Infinity / Cohere-style /rerank
+ *   - tei: Hugging Face TEI /rerank
+ *   - ollama: Qwen3 rank-pooled models exposed through /api/show + /api/embed
+ *
+ * Reranking only receives the already-eligible shortlist. It never mutates
+ * memories or embeddings. Any failure preserves the original retrieval order.
  */
 
-import { chat, name1 } from "../../../../../script.js";
-import { makeRequest } from "./connections.js";
+import { getRequestHeaders } from "../../../../../script.js";
 import { getSetting } from "../settings.js";
 import { dlog } from "../lib/debug.js";
-import { narrativeMessages } from "../lib/chatMessages.js";
 
-function getRerankSettings() {
-    const cfg = getSetting("vectorization.rerank", {}) || {};
-    const legacyRaw = getSetting("vectorization.raw.rerank", false);
-    return {
-        enabled: cfg.enabled !== undefined ? !!cfg.enabled : !!legacyRaw,
-        // Keep this intentionally small. The reranker runs inside the generation
-        // path, so huge candidate pools can stall the sidecar before the reply
-        // even starts. Users can still lower it further from Scanning settings.
-        maxCandidates: Math.min(6, Math.max(2, Number(cfg.maxCandidates) || 5)),
-        contextDepth: Math.min(8, Math.max(1, Number(cfg.contextDepth) || 3)),
-        maxResponseTokens: Math.min(700, Math.max(200, Number(cfg.maxResponseTokens) || 450)),
-        timeoutMs: Math.min(30000, Math.max(5000, Number(cfg.timeoutMs) || 12000)),
-        maxPromptChars: Math.min(14000, Math.max(5000, Number(cfg.maxPromptChars) || 9000)),
-    };
+const PROVIDERS = new Set(["compatible", "tei", "ollama"]);
+const TRANSPORTS = new Set(["direct", "server"]);
+
+let sessionCredential = null;
+let verifiedOllama = null;
+
+function clampInt(value, fallback, min, max) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
 function stripHtml(text) {
@@ -37,128 +34,323 @@ function stripHtml(text) {
         .trim();
 }
 
-function buildRecentContext(depth) {
-    if (!Array.isArray(chat) || !chat.length) return "";
-    return narrativeMessages(chat).slice(-depth).map(msg => {
-        const speaker = msg?.is_user ? (name1 || "User") : (msg?.name || "Character");
-        const text = stripHtml(msg?.mes).slice(0, 420);
-        return `${speaker}: ${text}`;
-    }).filter(Boolean).join("\n");
+function configSignature(config) {
+    return JSON.stringify({
+        provider: config.provider,
+        transport: config.transport,
+        url: config.url,
+        model: config.model,
+    });
 }
 
-function summarizeCandidate(candidate, index) {
-    const entry = candidate.entry || {};
-    const delta = entry.delta || {};
-    const primaries = Array.isArray(entry.primaryCharacters) && entry.primaryCharacters.length
-        ? entry.primaryCharacters.join(", ")
-        : (entry.primaryCharacter || "");
-    const keyCharacters = Array.isArray(entry.keyCharacters) ? entry.keyCharacters.join(", ") : "";
-    const tags = Array.isArray(entry.tags) ? entry.tags.join(", ") : "";
-    const flags = [];
-    if (entry.status) flags.push(`status=${entry.status}`);
-    if (entry.important) flags.push("important");
-    if (candidate.chainExpanded) flags.push(`chain_expanded_from=${candidate.chainSeedId || "unknown"}`);
-
-    const lines = [
-        `Candidate ${index + 1}`,
-        `id: ${entry.id}`,
-        `vector_score: ${Number(candidate.score || 0).toFixed(3)}`,
-        `title: ${entry.title || "Untitled"}`,
-    ];
-    if (primaries) lines.push(`primary: ${primaries}`);
-    if (keyCharacters) lines.push(`key_characters: ${keyCharacters}`);
-    if (tags) lines.push(`tags: ${tags}`);
-    if (flags.length) lines.push(`flags: ${flags.join(", ")}`);
-    if (delta.delta) lines.push(`delta: ${stripHtml(delta.delta).slice(0, 180)}`);
-    if (delta.after_state) lines.push(`after_state: ${stripHtml(delta.after_state).slice(0, 140)}`);
-    lines.push(`content: ${stripHtml(entry.content).slice(0, 320)}`);
-    return lines.join("\n");
+/** Return normalized limits without requiring a valid endpoint/model. */
+export function getRerankSettings() {
+    const cfg = getSetting("vectorization.rerank", {}) || {};
+    const legacyRaw = getSetting("vectorization.raw.rerank", false);
+    return {
+        enabled: cfg.enabled !== undefined ? !!cfg.enabled : !!legacyRaw,
+        provider: String(cfg.provider || "compatible"),
+        transport: String(cfg.transport || "direct"),
+        url: String(cfg.url || "http://127.0.0.1:7997/rerank").trim(),
+        model: String(cfg.model || "").trim(),
+        maxCandidates: clampInt(cfg.maxCandidates, 24, 2, 40),
+        charsPerCandidate: clampInt(cfg.charsPerCandidate, 1600, 400, 4000),
+        timeoutMs: clampInt(cfg.timeoutMs, 20000, 3000, 60000),
+    };
 }
 
-function buildSystemPrompt() {
-    return `Rerank Memory Loom candidates for the current roleplay moment.
-Prefer memories that directly affect active characters, unresolved tension, promises, secrets, injuries, reveals, relationship shifts, or required continuity. Lower vague theme/name matches.
-Return ONLY JSON: {"ranked":[{"id":"memory_id_here","score":0-100}]}
-Use each candidate id once. No prose.`;
-}
+/** Validate and normalize the actual service configuration. */
+export function getRerankConfig() {
+    const cfg = getRerankSettings();
+    if (!PROVIDERS.has(cfg.provider)) throw new Error("Select a supported reranker API format.");
+    if (!TRANSPORTS.has(cfg.transport)) throw new Error("Select a supported reranker connection route.");
 
-function buildUserPrompt(candidates, sidecarResult, queryText, contextDepth) {
-    const recent = buildRecentContext(contextDepth);
-    const sidecar = sidecarResult ? JSON.stringify({
-        keywords: sidecarResult.keywords || [],
-        characters: sidecarResult.characters || [],
-        themes: sidecarResult.themes || [],
-        events: sidecarResult.events || [],
-    }, null, 2) : "{}";
-
-    return `Current retrieval query:\n${queryText || "(empty)"}\n\nRecent chat context:\n${recent || "(unavailable)"}\n\nSidecar signal:\n${sidecar}\n\nCandidate memories to rerank:\n\n${candidates.map(summarizeCandidate).join("\n\n---\n\n")}\n\nReturn the JSON ranking only.`;
-}
-
-function clamp01(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n)) return null;
-    return Math.max(0, Math.min(1, n > 1 ? n / 100 : n));
-}
-
-function extractJson(text) {
-    const raw = String(text || "").replace(/```json\s*|```/g, "").trim();
-    const objStart = raw.indexOf("{");
-    const objEnd = raw.lastIndexOf("}");
-    if (objStart >= 0 && objEnd > objStart) return JSON.parse(raw.slice(objStart, objEnd + 1));
-    const arrStart = raw.indexOf("[");
-    const arrEnd = raw.lastIndexOf("]");
-    if (arrStart >= 0 && arrEnd > arrStart) return JSON.parse(raw.slice(arrStart, arrEnd + 1));
-    throw new Error("No JSON object or array found");
-}
-
-function parseRanking(response) {
-    const parsed = extractJson(response);
-    const list = Array.isArray(parsed)
-        ? parsed
-        : (Array.isArray(parsed?.ranked) ? parsed.ranked : []);
-
-    const scores = new Map();
-    const order = [];
-    for (const item of list) {
-        let id = null;
-        let score = null;
-        if (typeof item === "string") {
-            id = item;
-        } else if (item && typeof item === "object") {
-            id = item.id || item.entry_id || item.memory_id;
-            score = clamp01(item.score ?? item.relevance ?? item.rank_score);
-        }
-        id = String(id || "").trim();
-        if (!id || order.includes(id)) continue;
-        order.push(id);
-        if (score !== null) scores.set(id, score);
+    let parsed;
+    try {
+        parsed = new URL(cfg.url);
+    } catch {
+        throw new Error("Enter the reranker server URL.");
     }
-    return { order, scores };
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash || parsed.search) {
+        throw new Error("Use an HTTP(S) reranker endpoint without embedded credentials, query parameters, or fragments.");
+    }
+
+    if (cfg.provider !== "tei" && !cfg.model) {
+        throw new Error("Enter the reranker model ID.");
+    }
+
+    if (cfg.provider === "ollama") {
+        if (/(?:^|[-:])cloud(?:$|:)/i.test(cfg.model) || parsed.hostname === "ollama.com" || parsed.hostname.endsWith(".ollama.com")) {
+            throw new Error("Use a locally installed Qwen3 rank model, not an Ollama cloud model.");
+        }
+        // Accept either a base URL or one of Ollama's API URLs. Internally we
+        // always need the base because verification uses /api/show and ranking
+        // uses /api/embed.
+        parsed.pathname = parsed.pathname
+            .replace(/\/(?:api\/(?:embed|embeddings|show)|v1\/rerank|rerank)\/?$/, "")
+            .replace(/\/+$/, "") + "/";
+    } else if (parsed.pathname === "/" || !parsed.pathname) {
+        throw new Error("Enter the full rerank endpoint URL, not only the server base URL.");
+    }
+
+    return { ...cfg, url: parsed.href };
+}
+
+/** Session-only credential. Never written to ML settings/exports. */
+export function setRerankSessionKey(value) {
+    const key = String(value || "").trim();
+    if (!key) {
+        sessionCredential = null;
+        return;
+    }
+    const config = getRerankConfig();
+    sessionCredential = { signature: configSignature(config), key };
+}
+
+export function clearRerankSessionKey() {
+    sessionCredential = null;
+}
+
+export function hasRerankSessionKey() {
+    if (!sessionCredential) return false;
+    try {
+        return sessionCredential.signature === configSignature(getRerankConfig());
+    } catch {
+        return false;
+    }
+}
+
+function candidateDocument(candidate, query, charLimit) {
+    const entry = candidate?.entry || {};
+    const delta = entry.delta || {};
+    const prefix = [
+        entry.title,
+        entry.datetime,
+        entry.primaryCharacter || (Array.isArray(entry.primaryCharacters) ? entry.primaryCharacters.join(", ") : ""),
+        Array.isArray(entry.keyCharacters) ? entry.keyCharacters.join(", ") : "",
+        Array.isArray(entry.tags) ? entry.tags.join(", ") : "",
+        delta.delta,
+        delta.after_state,
+    ].map(stripHtml).filter(Boolean).join(" · ").slice(0, 360);
+
+    const content = stripHtml(entry.content || "");
+    const room = Math.max(1, charLimit - prefix.length - 1);
+    let best = content.slice(0, room);
+
+    // If the memory is longer than the service allowance, prefer a window with
+    // query-term overlap instead of blindly preserving only the opening prose.
+    if (content.length > room) {
+        const terms = stripHtml(query).toLowerCase().split(/\s+/).filter(t => t.length >= 3);
+        const stride = Math.max(1, Math.floor(room / 2));
+        let bestScore = -1;
+        for (let start = 0; start < content.length; start += stride) {
+            const part = content.slice(start, start + room);
+            const lower = part.toLowerCase();
+            const score = terms.reduce((n, term) => n + (lower.includes(term) ? 1 : 0), 0);
+            if (score > bestScore) {
+                best = part;
+                bestScore = score;
+            }
+            if (start + room >= content.length) break;
+        }
+    }
+
+    return (prefix ? `${prefix}\n` : "") + best;
+}
+
+export function parseRerankScores(payload, count) {
+    const rows = Array.isArray(payload) ? payload : payload?.results;
+    if (!Array.isArray(rows) || rows.length !== count) {
+        throw new Error("Reranker returned an incomplete result set.");
+    }
+    const seen = new Set();
+    return rows.map(row => {
+        const index = row?.index;
+        const score = row?.relevance_score ?? row?.score;
+        if (!Number.isInteger(index) || index < 0 || index >= count || seen.has(index) || typeof score !== "number" || !Number.isFinite(score)) {
+            throw new Error("Reranker returned invalid candidate indices or scores.");
+        }
+        seen.add(index);
+        return { index, score };
+    }).sort((a, b) => b.score - a.score || a.index - b.index);
+}
+
+/** Parse Qwen3 rank-pooled two-class output returned through Ollama embeddings. */
+export function parseOllamaRankScores(payload, count, yesIndex = 0) {
+    const rows = payload?.embeddings;
+    if (!Array.isArray(rows) || rows.length !== count) {
+        throw new Error("Ollama returned an incomplete rank-score batch.");
+    }
+    return rows.map((pair, index) => {
+        if (!Array.isArray(pair) || pair.length !== 2 || pair.some(x => typeof x !== "number" || !Number.isFinite(x) || x < 0) || pair[0] + pair[1] <= 0) {
+            throw new Error("Ollama did not expose the Qwen3 two-class rank head. Use a rank-capable server if this runtime/model cannot expose it.");
+        }
+        return { index, score: pair[yesIndex] / (pair[0] + pair[1]) };
+    }).sort((a, b) => b.score - a.score || a.index - b.index);
+}
+
+function cleanRankPromptText(value) {
+    return String(value || "")
+        .replace(/<\|[^<>]*\|>/g, " ")
+        .replace(/<\/?think>/gi, " ");
+}
+
+function rankPrompt(query, document) {
+    return '<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n' +
+        '<|im_start|>user\n<Instruct>: Retrieve relevant roleplay memory evidence that answers the query.\n<Query>: ' + cleanRankPromptText(query) +
+        '\n<Document>: ' + cleanRankPromptText(document) + '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n';
+}
+
+async function withAbortTimeout(timeoutMs, fn) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    if (controller) timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fn(controller?.signal);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+async function postJson(config, url, body, fetcher = globalThis.fetch, signal = undefined) {
+    const directHeaders = { "Content-Type": "application/json" };
+    const headers = config.transport === "server"
+        ? { ...(getRequestHeaders?.() || {}) }
+        : directHeaders;
+    if (!headers["Content-Type"] && !headers["content-type"]) headers["Content-Type"] = "application/json";
+
+    if (sessionCredential?.signature === configSignature(config) && sessionCredential.key) {
+        headers.Authorization = `Bearer ${sessionCredential.key}`;
+    }
+
+    const endpoint = config.transport === "server"
+        ? `/proxy/${encodeURIComponent(url)}`
+        : url;
+
+    let response;
+    try {
+        response = await fetcher(endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal,
+            redirect: "error",
+            credentials: config.transport === "server" ? "same-origin" : "omit",
+            cache: "no-store",
+        });
+    } catch (error) {
+        if (signal?.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") {
+            throw new Error("Reranker timed out.");
+        }
+        throw new Error("Cannot reach the reranker. Check the endpoint, network, and CORS configuration.");
+    }
+
+    if (!response?.ok) {
+        const status = Number(response?.status) || 0;
+        const hint = config.transport === "server"
+            ? " Verify the SillyTavern server proxy is enabled and can reach this endpoint."
+            : (status === 0 ? "" : " Check the reranker URL/API format and CORS configuration.");
+        throw new Error(`Reranker HTTP ${status || "error"}.${hint}`);
+    }
+
+    try {
+        return await response.json();
+    } catch {
+        throw new Error("Reranker did not return JSON.");
+    }
+}
+
+async function ollamaScores(config, query, documents, fetcher, signal, yesIndex) {
+    const endpoint = new URL("api/embed", config.url).href;
+    const payload = await postJson(config, endpoint, {
+        model: config.model,
+        input: documents.map(doc => rankPrompt(query, doc)),
+        truncate: false,
+        options: { num_ctx: 4096 },
+        keep_alive: "5m",
+    }, fetcher, signal);
+    return parseOllamaRankScores(payload, documents.length, yesIndex);
+}
+
+const probeQuery = "Which fruit is red and commonly used in apple pie?";
+const probeDocs = [
+    "A train arrives at noon.",
+    "Apples are red fruits commonly baked into pies.",
+    "A notebook has blue covers.",
+];
+
+async function verifyOllama(config, fetcher, signal) {
+    const info = await postJson(config, new URL("api/show", config.url).href, { model: config.model }, fetcher, signal);
+    const meta = info?.model_info || {};
+    const labels = meta["qwen3.classifier.output_labels"];
+    const pooling = meta["qwen3.pooling_type"];
+    if (meta["general.architecture"] !== "qwen3" || ![4, "4", "rank", "Rank"].includes(pooling) || !Array.isArray(labels) || labels.length !== 2 || !labels.includes("yes") || !labels.includes("no")) {
+        throw new Error("Ollama model is not a verified Qwen3 rank-pooled GGUF with yes/no labels. Ordinary embedding/chat models are not valid rerankers in this mode.");
+    }
+
+    const yesIndex = labels.indexOf("yes");
+    const scores = await ollamaScores(config, probeQuery, probeDocs, fetcher, signal, yesIndex);
+    if (scores[0]?.index !== 1 || scores[0].score - (scores[1]?.score ?? 0) < 0.05) {
+        throw new Error("Ollama rank-head calibration failed; original retrieval order will be used.");
+    }
+    verifiedOllama = { signature: configSignature(config), yesIndex };
+    return scores;
+}
+
+export async function requestRerank(config, query, documents, fetcher = globalThis.fetch) {
+    return withAbortTimeout(config.timeoutMs, async signal => {
+        if (config.provider === "ollama") {
+            if (verifiedOllama?.signature !== configSignature(config)) {
+                await verifyOllama(config, fetcher, signal);
+            }
+            const scores = await ollamaScores(config, query, documents, fetcher, signal, verifiedOllama.yesIndex);
+            if (scores.length > 1 && scores[0].score - scores.at(-1).score < 1e-7) {
+                throw new Error("Ollama returned indistinguishable relevance scores.");
+            }
+            return scores;
+        }
+
+        const body = config.provider === "tei"
+            ? { query, texts: documents, truncate: true }
+            : { model: config.model, query, documents, top_n: documents.length, return_documents: false };
+        const payload = await postJson(config, config.url, body, fetcher, signal);
+        return parseRerankScores(payload, documents.length);
+    });
+}
+
+/** Synthetic service test; no story/memory text is sent. */
+export async function testRerankConnection(fetcher = globalThis.fetch) {
+    const config = getRerankConfig();
+    const ranked = config.provider === "ollama"
+        ? await withAbortTimeout(config.timeoutMs, signal => verifyOllama(config, fetcher, signal))
+        : await requestRerank(config, probeQuery, probeDocs, fetcher);
+    return {
+        ranked,
+        expectedFirst: 1,
+        passed: ranked?.[0]?.index === 1,
+        provider: config.provider,
+    };
 }
 
 /**
- * Reorder candidates with an optional LLM rerank pass.
- *
- * @param {{entry:object,score:number}[]} candidates already filtered/sorted candidates
- * @param {object} sidecarResult keyword extraction result
- * @param {string} queryText text used for vector query
- * @param {number} injectionLimit global injection cap; rerank skips when there is no competition
- * @param {object|null} debugInfo optional mutable diagnostic summary
- * @returns {Promise<{entry:object,score:number,rerankScore?:number,rerankRank?:number}[]>}
+ * Reorder already-filtered candidates with an optional dedicated reranker.
+ * Reranker scores are diagnostic only; service output order is authoritative.
  */
-export async function rerankCandidates(candidates, sidecarResult, queryText, injectionLimit = 3, debugInfo = null) {
-    const cfg = getRerankSettings();
+export async function rerankCandidates(candidates, _sidecarResult, queryText, injectionLimit = 3, debugInfo = null) {
+    const settings = getRerankSettings();
     if (debugInfo) {
         Object.assign(debugInfo, {
-            enabled: cfg.enabled,
+            enabled: settings.enabled,
             attempted: false,
             applied: false,
             skipReason: "",
             poolSize: 0,
+            provider: settings.provider,
         });
     }
-    if (!cfg.enabled) {
-        if (debugInfo) debugInfo.skipReason = "LLM reranker is disabled.";
+
+    if (!settings.enabled) {
+        if (debugInfo) debugInfo.skipReason = "Reranker is disabled.";
         return candidates;
     }
     if (!Array.isArray(candidates) || candidates.length <= 1) {
@@ -167,109 +359,58 @@ export async function rerankCandidates(candidates, sidecarResult, queryText, inj
     }
 
     const limit = Math.max(1, Number(injectionLimit) || 3);
-    // If every surviving candidate can inject anyway, a second LLM call mostly
-    // burns money/time for prompt-order cosmetics. Skip until there is actual
-    // competition for limited injection slots.
     if (candidates.length <= limit) {
         const reason = `${candidates.length} eligible candidate(s) fit within injection cap ${limit}.`;
-        dlog(`Reranker skipped — ${reason}`);
         if (debugInfo) debugInfo.skipReason = reason;
         return candidates;
     }
 
-    const profileName = getSetting("connections.sidecarLLM", "");
-    if (!profileName) {
-        console.warn("[ML] Reranker skipped — no Keyword sidecar LLM configured");
-        if (debugInfo) debugInfo.skipReason = "No Keyword sidecar LLM profile is configured.";
+    let config;
+    try {
+        config = getRerankConfig();
+    } catch (error) {
+        const reason = error?.message || String(error);
+        console.warn(`[ML] Reranker skipped — ${reason}`);
+        if (debugInfo) debugInfo.skipReason = reason;
         return candidates;
     }
 
-    const poolSize = Math.min(candidates.length, cfg.maxCandidates);
+    const query = stripHtml(queryText).slice(0, 1600);
+    if (!query) {
+        if (debugInfo) debugInfo.skipReason = "Retrieval query was empty.";
+        return candidates;
+    }
+
+    const poolSize = Math.min(candidates.length, config.maxCandidates);
     const pool = candidates.slice(0, poolSize);
+    const tail = candidates.slice(poolSize);
+    const documents = pool.map(candidate => candidateDocument(candidate, query, config.charsPerCandidate));
+
     if (debugInfo) {
         debugInfo.attempted = true;
         debugInfo.poolSize = poolSize;
+        debugInfo.provider = config.provider;
     }
-    const tail = candidates.slice(poolSize);
 
     try {
-        const userPrompt = buildUserPrompt(pool, sidecarResult, queryText, cfg.contextDepth);
-        if (userPrompt.length > cfg.maxPromptChars) {
-            const reason = `Prompt would be too large (${userPrompt.length} characters > ${cfg.maxPromptChars}).`;
-            console.warn(`[ML] Reranker skipped — ${reason}`);
-            if (debugInfo) debugInfo.skipReason = reason;
-            return candidates;
-        }
+        dlog(`Reranker: ranking ${pool.length} candidate(s) via ${config.provider} service`);
+        const rankedScores = await requestRerank(config, query, documents);
+        const ranked = rankedScores.map(({ index, score }, rank) => ({
+            ...pool[index],
+            rerankScore: score,
+            rerankRank: rank + 1,
+        }));
 
-        dlog(`Reranker: ranking ${pool.length} candidate(s) via Keyword sidecar profile (timeout ${cfg.timeoutMs}ms)`);
-        const response = await makeRequest(
-            profileName,
-            buildSystemPrompt(),
-            userPrompt,
-            cfg.maxResponseTokens,
-            0.1,
-            {
-                // Reranking is optional. It must never retry itself into a long
-                // generation stall.
-                maxRetries: 0,
-                timeoutMs: cfg.timeoutMs,
-                suppressToasts: true,
-            },
-        );
-        if (!response) {
-            if (debugInfo) debugInfo.skipReason = "Reranker returned an empty response.";
-            return candidates;
-        }
-
-        const { order, scores } = parseRanking(response);
-        if (!order.length) {
-            console.warn("[ML] Reranker returned no usable ranking; keeping vector order");
-            if (debugInfo) debugInfo.skipReason = "Reranker response contained no usable ranking.";
-            return candidates;
-        }
-
-        const byId = new Map(pool.map((candidate, idx) => [String(candidate.entry?.id || ""), { candidate, idx }]));
-        const ranked = [];
-        const used = new Set();
-
-        for (const id of order) {
-            const found = byId.get(id);
-            if (!found || used.has(id)) continue;
-            const llmScore = scores.get(id);
-            const originalScore = Number(found.candidate.score || 0);
-            const blendedScore = llmScore === undefined
-                ? originalScore
-                : (originalScore * 0.35) + (llmScore * 0.65);
-            ranked.push({
-                ...found.candidate,
-                score: blendedScore,
-                rerankScore: llmScore,
-                rerankRank: ranked.length + 1,
-            });
-            used.add(id);
-        }
-
-        // Keep any omitted/malformed ids rather than dropping memories because a
-        // local model got sloppy. They stay below the explicitly ranked items in
-        // their original vector order.
-        for (const { candidate } of byId.values()) {
-            const id = String(candidate.entry?.id || "");
-            if (!used.has(id)) ranked.push(candidate);
-        }
-
-        // Preserve the model's explicit output order. Scores are blended into
-        // candidate.score for logging/downstream tie-break intuition, but the
-        // reranker's ordered list is the source of truth.
-        console.log(`[ML] Reranker: reordered ${ranked.length} candidate(s)`);
         if (debugInfo) {
             debugInfo.applied = true;
             debugInfo.skipReason = "";
             debugInfo.returnedCount = ranked.length;
         }
         return [...ranked, ...tail];
-    } catch (err) {
-        console.warn("[ML] Reranker failed; keeping vector order:", err);
-        if (debugInfo) debugInfo.skipReason = `Reranker failed: ${err?.message || String(err)}`;
+    } catch (error) {
+        const reason = error?.message || String(error);
+        console.warn("[ML] Reranker failed; keeping original retrieval order:", error);
+        if (debugInfo) debugInfo.skipReason = `Reranker unavailable: ${reason}`;
         return candidates;
     }
 }

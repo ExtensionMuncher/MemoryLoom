@@ -4,7 +4,7 @@ import { captureChatGuard } from "../lib/chatGuard.js";
  *
  * Renders the complete Settings tab with six accordion sections:
  *   1. Connections — LLM profile dropdowns (from ST's connection manager)
- *   2. Scanning — Sidecar scan frequency + optional LLM reranker
+ *   2. Scanning — Sidecar scan frequency + writer/helper output budgets
  *   3. Memory Writing — Prompts + folder suggestions/auto-tag toggles
  *   4. Injection — Inject toggle, placement, max entries per message
  *   5. Vectorization — Similarity threshold, query source, advanced raw settings,
@@ -28,6 +28,8 @@ import { reEmbedEntry, deleteEntryVector } from "../embed/embedder.js";
 import { getContext } from "../../../../extensions.js";
 import { getLastRetrievalTrace, clearLastRetrievalTrace } from "../lib/debug.js";
 import { isNarrativeMessage } from "../lib/chatMessages.js";
+import { setRerankSessionKey, clearRerankSessionKey, hasRerankSessionKey, testRerankConnection } from "../llm/reranker.js";
+import { removeInjection } from "../inject/promptInjector.js";
 
 // ─── Main Render ──────────────────────────────────────────
 
@@ -744,54 +746,6 @@ function renderScanning($pane) {
         setSetting("connections.maxResponseTokens", v);
     });
 
-    // ── LLM rerank ──────────────────────────────────────
-    const rerankSettings = getSetting('vectorization.rerank', {}) || {};
-    const legacyRerank = getSetting('vectorization.raw.rerank', false);
-    const rerankEnabled = rerankSettings.enabled !== undefined ? !!rerankSettings.enabled : !!legacyRerank;
-    const rerankMaxCandidates = Math.min(6, Math.max(2, Number(rerankSettings.maxCandidates) || 5));
-    const rerankContextDepth = Math.min(8, Math.max(1, Number(rerankSettings.contextDepth) || 3));
-    const rerankTimeoutMs = Math.min(30000, Math.max(5000, Number(rerankSettings.timeoutMs) || 12000));
-
-    $body.append(settingRow('LLM reranker', 'Optional second pass after vector search · uses the Keyword sidecar profile · skips quickly if it stalls',
-        `<label class="ml-toggle"><input type="checkbox" id="ml-setting-rerank-enabled" ${rerankEnabled ? 'checked' : ''}><span class="ml-slider"></span></label>`
-    ));
-    $body.find('#ml-setting-rerank-enabled').on('change', function(){
-        const cfg = getSetting('vectorization.rerank', {}) || {};
-        cfg.enabled = $(this).prop('checked');
-        setSetting('vectorization.rerank', cfg);
-        // Preserve backward compatibility for users who already had the old raw.rerank flag saved.
-        const raw = getSetting('vectorization.raw', {}) || {};
-        raw.rerank = cfg.enabled;
-        setSetting('vectorization.raw', raw);
-    });
-
-    $body.append(settingRow('Rerank candidate pool', 'Max filtered memories sent to the reranker prompt; keep this small for local sidecar models',
-        `<input type="number" id="ml-setting-rerank-maxCandidates" value="${rerankMaxCandidates}" min="2" max="6" step="1">`
-    ));
-    $body.find('#ml-setting-rerank-maxCandidates').on('change', function(){
-        const cfg = getSetting('vectorization.rerank', {}) || {};
-        cfg.maxCandidates = Math.min(6, Math.max(2, parseInt($(this).val()) || 5));
-        setSetting('vectorization.rerank', cfg);
-    });
-
-    $body.append(settingRow('Rerank context depth', 'Recent chat messages included in the reranker prompt',
-        `<input type="number" id="ml-setting-rerank-contextDepth" value="${rerankContextDepth}" min="1" max="8" step="1">`
-    ));
-    $body.find('#ml-setting-rerank-contextDepth').on('change', function(){
-        const cfg = getSetting('vectorization.rerank', {}) || {};
-        cfg.contextDepth = Math.min(8, Math.max(1, parseInt($(this).val()) || 3));
-        setSetting('vectorization.rerank', cfg);
-    });
-
-    $body.append(settingRow('Rerank timeout', 'Milliseconds before ML gives up and keeps vector order',
-        `<input type="number" id="ml-setting-rerank-timeoutMs" value="${rerankTimeoutMs}" min="5000" max="30000" step="1000">`
-    ));
-    $body.find('#ml-setting-rerank-timeoutMs').on('change', function(){
-        const cfg = getSetting('vectorization.rerank', {}) || {};
-        cfg.timeoutMs = Math.min(30000, Math.max(5000, parseInt($(this).val()) || 12000));
-        setSetting('vectorization.rerank', cfg);
-    });
-
     $pane.append($section);
 }
 
@@ -938,7 +892,12 @@ function renderInjection($pane) {
         `<label class="ml-toggle"><input type="checkbox" id="ml-setting-injectEnabled" ${injectEnabled ? "checked" : ""}><span class="ml-slider"></span></label>`
     ));
     $body.find("#ml-setting-injectEnabled").on("change", function () {
-        setSetting("injection.enabled", $(this).prop("checked"));
+        const enabled = $(this).prop("checked");
+        setSetting("injection.enabled", enabled);
+        // Disabling recall is an immediate prompt-state mutation, not something
+        // that waits for the next sidecar cadence. Otherwise a prior CORE MEMORY
+        // block can survive into a real RP request while the checkbox says off.
+        if (!enabled) removeInjection();
     });
 
     // Placement
@@ -1257,6 +1216,149 @@ function renderVectorization($pane) {
         toggleRawAdvanced($(this).val() === 'raw');
     });
 
+    // ── Dedicated rerank service ─────────────────────────
+    // Rerankers are not chat/generation LLMs. They use purpose-built ranking
+    // endpoints independent from Connection Manager and from the embedding model.
+    const rerankSettings = getSetting('vectorization.rerank', {}) || {};
+    const legacyRerank = getSetting('vectorization.raw.rerank', false);
+    const rerankEnabled = rerankSettings.enabled !== undefined ? !!rerankSettings.enabled : !!legacyRerank;
+    const rerankProvider = ['compatible','tei','ollama'].includes(rerankSettings.provider) ? rerankSettings.provider : 'compatible';
+    const rerankTransport = ['direct','server'].includes(rerankSettings.transport) ? rerankSettings.transport : 'direct';
+    const rerankUrl = rerankSettings.url || 'http://127.0.0.1:7997/rerank';
+    const rerankModel = rerankSettings.model || '';
+    const rerankMaxCandidates = Math.min(40, Math.max(2, Number(rerankSettings.maxCandidates) || 24));
+    const rerankChars = Math.min(4000, Math.max(400, Number(rerankSettings.charsPerCandidate) || 1600));
+    const rerankTimeoutMs = Math.min(60000, Math.max(3000, Number(rerankSettings.timeoutMs) || 20000));
+
+    $body.append(`<div class="ml-subhdr" style="margin-top:14px;font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:#888">Reranking</div>`);
+    $body.append(`<div class="ml-setting-sub" style="margin:2px 0 8px;line-height:1.45">Optional second-stage relevance ranking after vector/lexical retrieval. This connects to a dedicated reranker service, not a chat LLM profile. Only the eligible shortlist is sent; failures preserve the original retrieval order.</div>`);
+
+    $body.append(settingRow('Enable reranking', 'Apply a dedicated relevance model before category/global injection caps',
+        `<label class="ml-toggle"><input type="checkbox" id="ml-setting-rerank-enabled" ${rerankEnabled ? 'checked' : ''}><span class="ml-slider"></span></label>`
+    ));
+    $body.find('#ml-setting-rerank-enabled').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.enabled = $(this).prop('checked');
+        setSetting('vectorization.rerank', cfg);
+        const raw = getSetting('vectorization.raw', {}) || {};
+        raw.rerank = cfg.enabled;
+        setSetting('vectorization.raw', raw);
+    });
+
+    $body.append(settingRow('Reranker API format', 'Choose the protocol exposed by your reranker server',
+        `<select class="ml-setting-select" id="ml-setting-rerank-provider">
+            <option value="compatible"${rerankProvider==='compatible'?' selected':''}>Rerank API (vLLM / Infinity / Cohere-style)</option>
+            <option value="tei"${rerankProvider==='tei'?' selected':''}>Hugging Face TEI /rerank</option>
+            <option value="ollama"${rerankProvider==='ollama'?' selected':''}>Ollama (Qwen3 rank scores · experimental)</option>
+        </select>`
+    ));
+    $body.find('#ml-setting-rerank-provider').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.provider = $(this).val();
+        setSetting('vectorization.rerank', cfg);
+        clearRerankSessionKey();
+    });
+
+    $body.append(settingRow('Connection route', 'Direct requires CORS; server proxy requires SillyTavern\'s optional proxy to already be enabled',
+        `<select class="ml-setting-select" id="ml-setting-rerank-transport">
+            <option value="direct"${rerankTransport==='direct'?' selected':''}>Browser direct (CORS required)</option>
+            <option value="server"${rerankTransport==='server'?' selected':''}>ST server proxy (must already be enabled)</option>
+        </select>`
+    ));
+    $body.find('#ml-setting-rerank-transport').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.transport = $(this).val();
+        setSetting('vectorization.rerank', cfg);
+        clearRerankSessionKey();
+    });
+
+    $body.append(settingRow('Reranker URL', 'Ollama: base URL; other formats: full /rerank endpoint',
+        `<input type="text" class="ml-setting-select" id="ml-setting-rerank-url" value="${escapeHtml(rerankUrl)}" placeholder="http://127.0.0.1:7997/rerank">`
+    ));
+    $body.find('#ml-setting-rerank-url').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.url = $(this).val().trim();
+        setSetting('vectorization.rerank', cfg);
+        clearRerankSessionKey();
+    });
+
+    $body.append(settingRow('Reranker model ID', 'Required for compatible/Ollama; optional for TEI',
+        `<input type="text" class="ml-setting-select" id="ml-setting-rerank-model" value="${escapeHtml(rerankModel)}" placeholder="Qwen3-Reranker-0.6B">`
+    ));
+    $body.find('#ml-setting-rerank-model').on('change input', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.model = $(this).val().trim();
+        setSetting('vectorization.rerank', cfg);
+        clearRerankSessionKey();
+    });
+
+    $body.append(settingRow('Bearer API key', 'Optional · held only in this browser session and never saved/exported',
+        `<input type="password" class="ml-setting-select" id="ml-setting-rerank-key" value="" autocomplete="off" placeholder="session only">`
+    ));
+    $body.find('#ml-setting-rerank-key').on('change', function(){
+        try {
+            setRerankSessionKey($(this).val());
+            $('#ml-rerank-status').text($(this).val().trim() ? 'Session credential set for this reranker endpoint.' : 'Session credential cleared.');
+        } catch (error) {
+            $('#ml-rerank-status').text(error?.message || String(error));
+        }
+    });
+
+    $body.append(settingRow('Rerank candidate pool', 'Eligible candidates sent to the reranker (2–40)',
+        `<input type="number" id="ml-setting-rerank-maxCandidates" value="${rerankMaxCandidates}" min="2" max="40" step="1">`
+    ));
+    $body.find('#ml-setting-rerank-maxCandidates').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.maxCandidates = Math.min(40, Math.max(2, parseInt($(this).val()) || 24));
+        setSetting('vectorization.rerank', cfg);
+    });
+
+    $body.append(settingRow('Characters per candidate', 'Maximum memory text supplied to the reranker (400–4000)',
+        `<input type="number" id="ml-setting-rerank-chars" value="${rerankChars}" min="400" max="4000" step="100">`
+    ));
+    $body.find('#ml-setting-rerank-chars').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.charsPerCandidate = Math.min(4000, Math.max(400, parseInt($(this).val()) || 1600));
+        setSetting('vectorization.rerank', cfg);
+    });
+
+    $body.append(settingRow('Rerank timeout', 'Milliseconds before ML falls back to original retrieval order',
+        `<input type="number" id="ml-setting-rerank-timeoutMs" value="${rerankTimeoutMs}" min="3000" max="60000" step="1000">`
+    ));
+    $body.find('#ml-setting-rerank-timeoutMs').on('change', function(){
+        const cfg = getSetting('vectorization.rerank', {}) || {};
+        cfg.timeoutMs = Math.min(60000, Math.max(3000, parseInt($(this).val()) || 20000));
+        setSetting('vectorization.rerank', cfg);
+    });
+
+    $body.append(`<div class="ml-setting-sub" style="margin:6px 0 8px;line-height:1.45">Ollama mode expects a locally installed Qwen3 rank-pooled GGUF. ML verifies <code>/api/show</code> metadata and runs a synthetic rank test before sending any memory excerpts. If the rank head is unavailable, reranking falls back safely.</div>`);
+    $body.append(`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
+        <button class="menu_button" id="ml-test-reranker">Test reranker connection</button>
+        <button class="menu_button" id="ml-clear-rerank-key">Clear session API key</button>
+        <span id="ml-rerank-status" style="font-size:11px;color:#888">${hasRerankSessionKey() ? 'Session credential is set for the current reranker endpoint.' : 'Not tested in this session.'}</span>
+    </div>`);
+    $body.find('#ml-clear-rerank-key').on('click', function(){
+        clearRerankSessionKey();
+        $body.find('#ml-setting-rerank-key').val('');
+        $body.find('#ml-rerank-status').text('Session credential cleared.');
+    });
+    $body.find('#ml-test-reranker').on('click', async function(){
+        const $btn = $(this);
+        const $status = $body.find('#ml-rerank-status');
+        $btn.prop('disabled', true);
+        $status.text('Testing with synthetic example documents…');
+        try {
+            const result = await testRerankConnection();
+            $status.text(result.passed
+                ? `Connection OK · ${result.provider} · expected match ranked first.`
+                : `Connection responded, but the expected match was not ranked first. Check model suitability.`);
+        } catch (error) {
+            $status.text(error?.message || String(error));
+        } finally {
+            $btn.prop('disabled', false);
+        }
+    });
+
     // ── Raw advanced settings ───────────────────────────
     const rawSettings = getSetting('vectorization.raw', {});
     const $rawAdvanced = $(`
@@ -1331,7 +1433,7 @@ function renderData($pane) {
     `);
     $body.find("#ml-undo-scan-btn").on("click", async () => {
         const { undoLastScan } = await import("../data/scenes.js");
-        if (undoLastScan()) { toastr?.success?.("Last scan undone."); }
+        if (await undoLastScan()) { toastr?.success?.("Last scan undone."); }
         else { toastr?.warning?.("No scan to undo."); }
     });
 

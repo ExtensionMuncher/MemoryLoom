@@ -153,12 +153,13 @@ export async function runRetrievalPipeline(sidecarResult) {
     // fallback. The previous version returned here, so the fallback was never
     // reached — exactly the failure seen in F12 logs.
     let candidates = [];
-    if (!rawResults || !rawResults.hashes || rawResults.hashes.length === 0) {
+    const acceptedMetadata = Array.isArray(rawResults?.metadata) ? rawResults.metadata : [];
+    if (!acceptedMetadata.length) {
         dlog("Retriever: no vector hits above threshold; trying lexical fallback");
     } else {
-        trace.vectorHitCount = rawResults.hashes.length;
-        dlog(`Retriever: ${rawResults.hashes.length} raw vector hit(s)`);
-        candidates = mapHashesToEntries(rawResults);
+        trace.vectorHitCount = acceptedMetadata.length;
+        dlog(`Retriever: ${acceptedMetadata.length} threshold-accepted vector row(s) (${rawResults?.hashes?.length || 0} raw ranked hash(es))`);
+        candidates = mapVectorResultsToEntries(rawResults, { threshold });
     }
 
     const beforeLexical = candidates.length;
@@ -180,11 +181,11 @@ export async function runRetrievalPipeline(sidecarResult) {
     const initialFiltered = [...filtered];
     filtered = expandChainCandidates(initialFiltered, queryText, recordById, trace.chainExpansion);
 
-    // Optional LLM rerank: after vector/lexical retrieval, one-hop chain
+    // Optional dedicated rerank-service pass: after vector/lexical retrieval, one-hop chain
     // expansion, and normal filters,
     // before category/global caps choose the final injection set. Disabled by
     // default because it adds one extra LLM call only when there are more
-    // candidates than injection slots. Uses the Keyword sidecar profile.
+    // candidates than injection slots. Uses the configured rerank service.
     filtered = await rerankCandidates(filtered, sidecarResult, queryText, maxEntries, trace.reranker);
     assertChat();
     // The reranker can await a remote model. Rebind every result to the live
@@ -429,14 +430,57 @@ function categoryOfEntry(e) {
     return "character";
 }
 
-function mapHashesToEntries(results) {
+/**
+ * Map SillyTavern's native vector-query contract to Memory Loom entries.
+ *
+ * ST returns:
+ *   metadata = ONLY threshold-accepted result metadata (each row carries hash)
+ *   hashes   = the unfiltered ranked top-K hash list
+ *
+ * The arrays are deliberately not positional peers. When a host metadata row
+ * has no score (1.18/1.19), use an explicit rank-derived score that is guaranteed
+ * to remain at/above the threshold the host already enforced. Duplicate memories
+ * sharing one text hash are all owners of that accepted vector.
+ */
+export function mapVectorResultsToEntries(results, options = {}) {
     const candidates = [];
-    const entries = getEntries();
-    for (let i = 0; i < results.hashes.length; i++) {
-        const hash = results.hashes[i];
-        const score = Number(results.metadata[i]?.score) || 0;
-        const entry = Object.values(entries).find(e => e.vectorHash === hash);
-        if (entry) {
+    const entries = options.entries || getEntries();
+    const accepted = Array.isArray(results?.metadata) ? results.metadata : [];
+    const rawHashes = Array.isArray(results?.hashes) ? results.hashes.map(Number) : [];
+    const thresholdRaw = Number(options.threshold);
+    const threshold = Number.isFinite(thresholdRaw) ? Math.max(0, Math.min(1, thresholdRaw)) : 0;
+
+    const rawRank = new Map();
+    rawHashes.forEach((hash, index) => { if (Number.isFinite(hash) && !rawRank.has(hash)) rawRank.set(hash, index); });
+    const ownersByHash = new Map();
+    for (const entry of Object.values(entries || {})) {
+        const hash = Number(entry?.vectorHash);
+        if (!Number.isFinite(hash)) continue;
+        if (!ownersByHash.has(hash)) ownersByHash.set(hash, []);
+        ownersByHash.get(hash).push(entry);
+    }
+
+    const seenEntries = new Set();
+    const seenAcceptedHashes = new Set();
+    accepted.forEach((meta, acceptedIndex) => {
+        const hash = Number(meta?.hash);
+        if (!Number.isFinite(hash) || seenAcceptedHashes.has(hash)) return;
+        seenAcceptedHashes.add(hash);
+        const owners = ownersByHash.get(hash) || [];
+        if (!owners.length) return;
+
+        let score = Number(meta?.score);
+        if (!Number.isFinite(score)) {
+            const rank = rawRank.has(hash) ? rawRank.get(hash) : acceptedIndex;
+            const denom = Math.max(1, (rawHashes.length || accepted.length) - 1);
+            const rankWeight = Math.max(0, Math.min(1, 1 - (rank / denom)));
+            score = threshold + ((1 - threshold) * rankWeight);
+        }
+        score = Math.max(threshold, Math.min(1, score));
+
+        for (const entry of owners) {
+            if (!entry?.id || seenEntries.has(entry.id)) continue;
+            seenEntries.add(entry.id);
             candidates.push({
                 entry,
                 score,
@@ -445,7 +489,7 @@ function mapHashesToEntries(results) {
                 lexicalTerms: [],
             });
         }
-    }
+    });
     return candidates;
 }
 

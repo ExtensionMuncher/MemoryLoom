@@ -126,6 +126,11 @@ const SIDECAR_TIMEOUT_MS = 45000; // hard cap per run — a hung LLM call must n
 
 async function runSidecarPipeline(trigger) {
     const assertChat = captureChatGuard();
+    if (!getSetting("injection.enabled", true)) {
+        removeInjection();
+        dlog("Sidecar skipped — matched-memory injection is disabled; stale prompt block cleared");
+        return;
+    }
     const liveCount = syncRuntimeMessageState(`sidecar ${trigger}`);
     const rawFreq = Number(getSetting("scanFrequency", 1));
     const freq = Number.isFinite(rawFreq) && rawFreq > 0 ? Math.floor(rawFreq) : 1;
@@ -210,7 +215,14 @@ async function runSidecarPipeline(trigger) {
  */
 globalThis.memoryLoomGenerateInterceptor = async function (chat, contextSize, abort, type) {
     try {
-        if (!isEnabled()) return;
+        if (!isEnabled()) { removeInjection(); return; }
+        // Defensive prompt hygiene: an opt-out/import/programmatic settings change
+        // must clear a previously registered block before ST assembles this turn,
+        // even when cadence/pause/empty-library checks would skip the sidecar.
+        if (!getSetting("injection.enabled", true)) {
+            removeInjection();
+            return;
+        }
         if (isMLInternalGen()) { dlog("Interceptor: skipped (Memory Loom internal generation)"); return; }
         if (type === "quiet") { dlog("Interceptor: skipped (quiet generation)"); return; }
         dlog(`Interceptor: generation starting (type: ${type || "normal"})`);

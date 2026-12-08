@@ -17,10 +17,10 @@ import { captureChatGuard } from "../lib/chatGuard.js";
 
 import { makeRequest, getLastRequestDiagnostic } from "./connections.js";
 import { getScene, getPreviousSceneSummaries } from "../data/scenes.js";
-import { getAllEntries } from "../data/entries.js";
+import { getAllEntries, getWorldUpdateRevision } from "../data/entries.js";
 import { getPendingEntries, savePendingEntries, getWorldScale } from "../data/storage.js";
 import { getSetting } from "../settings.js";
-import { getSceneMessages } from "./writer.js";
+import { getSceneMessages, captureSceneSourceGuard } from "./writer.js";
 import { dlog } from "../lib/debug.js";
 import { isEffectivelySuppressed } from "../data/suppression.js";
 
@@ -30,13 +30,15 @@ function getMaxResponseTokens() {
 }
 
 /** Pull existing world memories so the model can reconcile against known lore. */
-function getKnownWorldFacts() {
-    const all = getAllEntries()
+function getKnownWorldFactSnapshot() {
+    const entries = getAllEntries()
         .filter(e => e.category === "world" && !isEffectivelySuppressed(e))
-        .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
-    // Cap the list so a long backlog of known facts doesn't dominate the prompt
-    // and push the model toward "everything's already known → nothing new".
-    return all.slice(0, 12).map(e => `[id:${e.id}] ${e.title}: ${(e.content || "").slice(0, 180)}`);
+        .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+        .slice(0, 12);
+    return {
+        promptFacts: entries.map(e => `[id:${e.id}] ${e.title}: ${(e.content || "").slice(0, 180)}`),
+        revisions: new Map(entries.map(e => [e.id, getWorldUpdateRevision(e)])),
+    };
 }
 
 function buildWorldSystemPrompt() {
@@ -189,7 +191,7 @@ Record what genuinely qualifies. Only if the scene establishes nothing new at th
 }
 
 /** Parse world-memory and world-update blocks out of the LLM response. */
-function parseWorldResponse(response, sceneId) {
+function parseWorldResponse(response, sceneId, knownFactRevisions = new Map()) {
     if (!response) return null;
     const hasBlocks = /#\s*WORLD\s+(MEMORY|UPDATE|EVENT)/i.test(response);
     if (!hasBlocks && /\[NO WORLD MEMORY\]/i.test(response)) return [];
@@ -244,10 +246,10 @@ function parseWorldResponse(response, sceneId) {
             const rawLine = (block.match(/Target[*_:\s]*([^\n]*)/i) || [])[1] || "";
             const idMatch = rawLine.match(/ml_entry_[A-Za-z0-9_]+/);
             const targetId = idMatch ? idMatch[0] : "";
-            const validTarget = targetId && getAllEntries().some(entry => entry.id === targetId
-                && entry.category === "world" && !isEffectivelySuppressed(entry));
-            if (validTarget) {
+            const capturedRevision = targetId ? knownFactRevisions.get(targetId) : "";
+            if (capturedRevision) {
                 base.updateTargetId = targetId;   // marks this as a revision
+                base.updateTargetRevision = capturedRevision;
                 base.source = "scene_world_update";
             } else {
                 console.warn(`[ML] World memory: discarded UPDATE with missing or unknown target "${targetId || "blank"}".`);
@@ -276,12 +278,12 @@ export async function generateWorldMemories(sceneId, force = false) {
     const profileName = getSetting("connections.memoryWriterLLM", "");
     if (!profileName) return null;
 
-    const scene = getScene(sceneId);
-    if (!scene) return null;
-
-    const sceneMessages = getSceneMessages(scene, true); // world scan reads hidden messages too
+    const sourceGuard = captureSceneSourceGuard(sceneId, { includeHidden: true });
+    const scene = sourceGuard.scene;
+    const sceneMessages = sourceGuard.sceneMessages; // world scan reads hidden narrative too
     const previousSummaries = getPreviousSceneSummaries(sceneId);
-    const knownFacts = getKnownWorldFacts();
+    const knownFactSnapshot = getKnownWorldFactSnapshot();
+    const knownFacts = knownFactSnapshot.promptFacts;
 
     const sys = buildWorldSystemPrompt();
     // The current scene summary is metadata for the user/library, not evidence for
@@ -296,6 +298,7 @@ export async function generateWorldMemories(sceneId, force = false) {
     });
     const diagnostic = getLastRequestDiagnostic();
     assertChat();
+    sourceGuard.assertFresh();
     if (!response) {
         console.warn("[ML] World memory: no visible response from LLM", diagnostic || "");
         dlog("World memory: empty response from LLM");
@@ -303,12 +306,13 @@ export async function generateWorldMemories(sceneId, force = false) {
     }
 
     dlog(`World memory: raw response (${response.length} chars):`, response.slice(0, 600));
-    const entries = parseWorldResponse(response, sceneId);
+    const entries = parseWorldResponse(response, sceneId, knownFactSnapshot.revisions);
     if (entries === null) {
         console.warn(`[ML] World memory: response could not be parsed for ${sceneId}.`);
         return null;
     }
     dlog(`World memory: ${entries.length} world fact(s) parsed from response`);
+    sourceGuard.assertFresh();
     if (entries.length > 0) {
         const existing = getPendingEntries() || [];
         savePendingEntries([...existing, ...entries]);

@@ -7,6 +7,6 @@
     "js": "index.js",
     "css": "style.css",
     "author": "ExtensionMuncher",
-    "version": "0.1.45",
+    "version": "0.1.52",
     "generate_interceptor": "memoryLoomGenerateInterceptor"
 }

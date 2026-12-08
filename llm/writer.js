@@ -17,7 +17,7 @@ import { makeRequest, getLastRequestDiagnostic } from "./connections.js";
 import { getSetting } from "../settings.js";
 import { chat, name1 } from "../../../../../script.js";
 import { getContext } from "../../../../extensions.js";
-import { getScene, getPreviousSceneSummaries, updateSceneSummary, updateSceneGeneration } from "../data/scenes.js";
+import { getScene, ensureSceneSourceRevision, getPreviousSceneSummaries, updateSceneSummary, updateSceneGeneration } from "../data/scenes.js";
 import { getPendingEntries, savePendingEntries } from "../data/storage.js";
 import { getAllEntries } from "../data/entries.js";
 import { getAllChains } from "../data/chains.js";
@@ -74,6 +74,49 @@ Your previous attempt produced extensive private reasoning but only a tiny, unus
 ${originalUserPrompt}`;
 }
 
+/** Capture the exact scene source a writer request is allowed to mutate. */
+export function captureSceneSourceGuard(sceneId, options = {}) {
+    const includeHidden = options.includeHidden === true;
+    const includeSummary = options.includeSummary === true;
+    const scene = ensureSceneSourceRevision(sceneId);
+    if (!scene) {
+        const error = new Error(`Scene not found: ${sceneId}`);
+        error.name = "MLStaleSceneError";
+        throw error;
+    }
+    const snapshot = {
+        id: scene.id,
+        messageStart: scene.messageStart,
+        messageEnd: scene.messageEnd,
+        status: scene.status,
+        createdAt: scene.createdAt || 0,
+        sourceRevision: String(scene.sourceRevision || ""),
+        evidence: getSceneMessages(scene, includeHidden),
+        summary: includeSummary ? String(scene.llmSummary || "") : null,
+    };
+
+    const assertFresh = () => {
+        const current = getScene(sceneId);
+        const currentEvidence = current ? getSceneMessages(current, includeHidden) : null;
+        const fresh = current
+            && current.id === snapshot.id
+            && current.messageStart === snapshot.messageStart
+            && current.messageEnd === snapshot.messageEnd
+            && current.status === snapshot.status
+            && Number(current.createdAt || 0) === Number(snapshot.createdAt)
+            && String(current.sourceRevision || "") === snapshot.sourceRevision
+            && currentEvidence === snapshot.evidence
+            && (!includeSummary || String(current.llmSummary || "") === snapshot.summary);
+        if (!fresh) {
+            const error = new Error(`Scene ${sceneId} changed while writer output was being generated.`);
+            error.name = "MLStaleSceneError";
+            throw error;
+        }
+        return current;
+    };
+    return { scene, sceneMessages: snapshot.evidence, snapshot, assertFresh };
+}
+
 // ─── Scene Summary Generation ─────────────────────────────
 
 /**
@@ -94,14 +137,16 @@ export async function generateSceneSummary(sceneId) {
         return null;
     }
 
-    const scene = getScene(sceneId);
-    if (!scene) {
-        console.warn(`[ML] Scene not found: ${sceneId}`);
+    let sourceGuard;
+    try { sourceGuard = captureSceneSourceGuard(sceneId); }
+    catch (error) {
+        console.warn(`[ML] Scene not found or stale: ${sceneId}`);
         return null;
     }
+    const scene = sourceGuard.scene;
 
     // Get the scene's messages
-    const sceneMessages = getSceneMessages(scene);
+    const sceneMessages = sourceGuard.sceneMessages;
     // Get previous scene summaries for continuity context
     const previousSummaries = getPreviousSceneSummaries(sceneId);
 
@@ -112,9 +157,10 @@ export async function generateSceneSummary(sceneId) {
     const summary = await makeRequest(profileName, systemPrompt, userPrompt, getGeneralMaxResponseTokens(), 0.7, {
         requestLabel: "the scene summary",
     });
+    assertChat();
+    sourceGuard.assertFresh();
     updateSceneGeneration(sceneId, { lastRequest: getLastRequestDiagnostic() });
 
-    assertChat();
     if (summary) {
         updateSceneSummary(sceneId, summary);
         console.log(`[ML] Writer: scene summary generated (${summary.length} chars)`);
@@ -135,10 +181,9 @@ export async function generateMemoryEntries(sceneId, options = {}) {
     const profileName = getSetting("connections.memoryWriterLLM", "");
     if (!profileName) return null;
 
-    const scene = getScene(sceneId);
-    if (!scene) return null;
-
-    const sceneMessages = getSceneMessages(scene);
+    const sourceGuard = captureSceneSourceGuard(sceneId, { includeSummary: true });
+    const scene = sourceGuard.scene;
+    const sceneMessages = sourceGuard.sceneMessages;
     const previousSummaries = getPreviousSceneSummaries(sceneId);
     const memoryContext = selectWriterMemoryContext(sceneMessages);
 
@@ -151,9 +196,10 @@ export async function generateMemoryEntries(sceneId, options = {}) {
         requestLabel: "character memory generation",
     });
     let requestDiagnostic = getLastRequestDiagnostic();
+    assertChat();
+    sourceGuard.assertFresh();
     updateSceneGeneration(sceneId, { lastRequest: requestDiagnostic });
 
-    assertChat();
     if (!response && ["empty", "reasoning_only"].includes(requestDiagnostic?.status)) {
         // Empty/reasoning-only provider replies do not throw, so the transport
         // retry loop cannot help. Give this high-value scene-close stage one
@@ -163,15 +209,19 @@ export async function generateMemoryEntries(sceneId, options = {}) {
         console.warn(`[ML] Writer: ${requestDiagnostic.status} response for ${sceneId}; retrying character memory generation once.`);
         await new Promise(resolve => setTimeout(resolve, 5000));
         assertChat();
+        sourceGuard.assertFresh();
         response = await makeRequest(profileName, systemPrompt, userPrompt, getMemoryWriterMaxResponseTokens(), 0.85, {
             requestLabel: "character memory generation retry",
             preferNoThink: requestDiagnostic.status === "reasoning_only",
         });
         requestDiagnostic = getLastRequestDiagnostic();
+        assertChat();
+        sourceGuard.assertFresh();
         updateSceneGeneration(sceneId, { lastRequest: requestDiagnostic });
     }
 
     assertChat();
+    sourceGuard.assertFresh();
     if (!response) {
         console.warn("[ML] Writer: no response from LLM", requestDiagnostic || "");
         return null;
@@ -197,6 +247,7 @@ export async function generateMemoryEntries(sceneId, options = {}) {
         });
         await new Promise(resolve => setTimeout(resolve, 2500));
         assertChat();
+        sourceGuard.assertFresh();
 
         const recoveryPrompt = buildReasoningStarvationRecoveryPrompt(userPrompt);
         response = await makeRequest(profileName, systemPrompt, recoveryPrompt, getMemoryWriterMaxResponseTokens(), 0.75, {
@@ -204,9 +255,12 @@ export async function generateMemoryEntries(sceneId, options = {}) {
             preferNoThink: true,
         });
         requestDiagnostic = getLastRequestDiagnostic();
+        assertChat();
+        sourceGuard.assertFresh();
         updateSceneGeneration(sceneId, { lastRequest: requestDiagnostic });
 
         assertChat();
+        sourceGuard.assertFresh();
         if (!response) {
             console.warn("[ML] Writer: no-think recovery returned no visible answer", requestDiagnostic || "");
             return null;
@@ -223,6 +277,7 @@ export async function generateMemoryEntries(sceneId, options = {}) {
         console.warn(`[ML] Writer: detected source-copy pattern for ${sceneId}; requesting one rewrite pass.`);
         await new Promise(resolve => setTimeout(resolve, 2500));
         assertChat();
+        sourceGuard.assertFresh();
 
         const repairPrompt = buildAntiCopyRepairPrompt(response, sceneMessages, previousSummaries);
         const repaired = await makeRequest(profileName, systemPrompt, repairPrompt, getMemoryWriterMaxResponseTokens(), 0.9, {
@@ -230,6 +285,7 @@ export async function generateMemoryEntries(sceneId, options = {}) {
         });
 
         assertChat();
+        sourceGuard.assertFresh();
         if (repaired) {
             const repairedEntries = parseWriterResponse(repaired, sceneId);
             if (repairedEntries?.length) {
@@ -246,6 +302,7 @@ export async function generateMemoryEntries(sceneId, options = {}) {
 
     entries = sanitizeWriterSupersessionProposals(entries, { allowSupersession: !options.batchChainScanId });
 
+    sourceGuard.assertFresh();
     if (entries && entries.length > 0) {
         if (options.batchChainScanId) {
             for (const entry of entries) entry.batchChainScanId = String(options.batchChainScanId);
@@ -430,7 +487,7 @@ async function executeWriterFlow(sceneId, options = {}) {
                     updateSceneGeneration(sceneId, { world: "complete", worldError: "" });
                 }
             } catch (e) {
-                if (e?.name === "MLStaleChatError") throw e;
+                if (e?.name === "MLStaleChatError" || e?.name === "MLStaleSceneError") throw e;
                 console.error("[ML] World memory generation failed:", e);
                 const message = requestFailureMessage("World memory generation failed.", sceneId);
                 updateSceneGeneration(sceneId, { world: "failed", worldError: message });
@@ -482,6 +539,10 @@ export function runWriterFlow(sceneId, options = {}) {
     if (writerFlowsInFlight.has(flowKey)) return writerFlowsInFlight.get(flowKey);
     const task = executeWriterFlow(sceneId, options).catch((error) => {
         if (error?.name === "MLStaleChatError") throw error;
+        if (error?.name === "MLStaleSceneError") {
+            console.warn(`[ML] Writer flow discarded stale output for ${sceneId}:`, error.message);
+            return { ok: false, partial: false, stale: true, stage: "scene", error: error.message, entries: [], worldEntries: [], sceneId };
+        }
         console.error(`[ML] Writer flow failed for ${sceneId}:`, error);
         const generation = getScene(sceneId)?.generation || {};
         const stage = ["summary", "memories", "world"].find(key => generation[key] === "running") || "writer";

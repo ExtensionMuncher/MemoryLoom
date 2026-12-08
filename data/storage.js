@@ -123,6 +123,7 @@ function ensureChatNamespace() {
             stickiness: {},        // Tracks which entries are currently "sticky" { entryId: messagesRemaining }
             cooldowns: {},         // Tracks cooldown timers { entryId: messagesRemaining }
             worldScale: "",        // Per-chat free-text describing the world's scale/scope, read by the world writer to anchor world-EVENT detection altitude
+            lastScanUndoReceipt: null, // Chat-scoped exact scene receipt for safe Undo Last Scan
         };
     }
 }
@@ -151,7 +152,7 @@ export function clearCurrentChatData() {
         entries: {}, folders: [], scenes: [], consolidations: {}, chains: {},
         pendingChainProposals: [], chainBatches: [], postBatchChainScans: [], pendingEntries: null,
         messageCounter: 0, sidecarPauseCadence: null, lastSidecarRun: null,
-        openSceneId: null, stickiness: {}, cooldowns: {}, worldScale: "",
+        openSceneId: null, stickiness: {}, cooldowns: {}, worldScale: "", lastScanUndoReceipt: null,
     };
     for (const key of Object.keys(data)) delete data[key];
     Object.assign(data, clean);
@@ -672,11 +673,14 @@ export function getDefaultSettings() {
                 rerank: false,         // Legacy flag; vectorization.rerank.enabled is the active setting
             },
             rerank: {
-                enabled: false,        // Optional LLM second pass after vector search; uses the Keyword sidecar LLM profile
-                maxCandidates: 5,      // Max filtered candidates to send to the reranker prompt
-                contextDepth: 3,       // Recent chat messages included as reranker context
-                maxResponseTokens: 450,
-                timeoutMs: 12000,      // Reranker is optional; skip quickly if the sidecar model stalls
+                enabled: false,        // Optional dedicated rerank-service pass after vector search
+                provider: "compatible", // compatible, tei, or ollama
+                transport: "direct",    // direct browser fetch or ST server proxy
+                url: "http://127.0.0.1:7997/rerank",
+                model: "",
+                maxCandidates: 24,     // Eligible shortlist sent to the reranker
+                charsPerCandidate: 1600,
+                timeoutMs: 20000,      // Failure keeps original retrieval order
             },
             chainExpansion: {
                 enabled: true,         // Local, one-hop expansion after normal retrieval
@@ -708,6 +712,214 @@ export function getDefaultSettings() {
             exemptPinned: true,        // Pinned memories always inject at full priority
         },
     };
+}
+
+
+
+// ─── Durable chat persistence ─────────────────────────────
+
+function samePersistenceTarget(a, b) {
+    if (!a || !b) return false;
+    return a.kind === b.kind && a.chatId === b.chatId && a.groupId === b.groupId && a.characterId === b.characterId;
+}
+
+function persistenceTargetKey(target) {
+    if (!target) return "";
+    return [target.kind || "", target.groupId || "", target.characterId ?? "", target.chatId || ""].join("::");
+}
+
+function replaceObjectContents(target, source) {
+    for (const key of Object.keys(target)) delete target[key];
+    Object.assign(target, structuredClone(source));
+}
+
+function persistedStateMatchesSnapshot(persisted, snapshot) {
+    try { return JSON.stringify(persisted ?? null) === JSON.stringify(snapshot ?? null); }
+    catch { return false; }
+}
+
+// Durable Memory Loom mutations are serialized per chat. This is deliberately
+// extension-local: it prevents an older verification/rollback path from racing a
+// newer ML mutation without taking a host-wide lock or blocking unrelated chats.
+const durableMutationTails = new Map();
+
+function enqueueDurableMutation(target, task) {
+    const key = persistenceTargetKey(target);
+    const previous = durableMutationTails.get(key) || Promise.resolve();
+    const run = previous.catch(() => {}).then(task);
+    const tail = run.catch(() => {}).finally(() => {
+        if (durableMutationTails.get(key) === tail) durableMutationTails.delete(key);
+    });
+    durableMutationTails.set(key, tail);
+    return run;
+}
+
+/** Capture the exact chat file that owns the current Memory Loom state. */
+export function captureChatPersistenceTarget() {
+    const ctx = getContext();
+    const chatId = ctx?.chatId || null;
+    if (!chatId) throw new Error("No active chat is available for persistence.");
+    if (ctx.groupId) {
+        return { kind: "group", chatId, groupId: ctx.groupId, characterId: null, dataRef: getChatData() };
+    }
+    const character = ctx.characters?.[ctx.characterId];
+    if (!character) throw new Error("The active character could not be resolved for persistence.");
+    return {
+        kind: "character",
+        chatId,
+        groupId: null,
+        characterId: ctx.characterId,
+        characterName: character.name,
+        avatar: character.avatar,
+        dataRef: getChatData(),
+    };
+}
+
+async function readPersistedMlData(target) {
+    const ctx = getContext();
+    const endpoint = target.kind === "group" ? "/api/chats/group/get" : "/api/chats/get";
+    const body = target.kind === "group"
+        ? { id: target.chatId }
+        : { ch_name: target.characterName, file_name: target.chatId, avatar_url: target.avatar };
+    const response = await fetch(endpoint, {
+        method: "POST",
+        headers: ctx?.getRequestHeaders?.() || { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        cache: "no-cache",
+    });
+    if (!response.ok) throw new Error(`Persistence readback failed (${response.status}).`);
+    const payload = await response.json();
+    if (!Array.isArray(payload)) throw new Error("Persistence readback returned an invalid chat payload.");
+    return payload?.[0]?.chat_metadata?.[NAMESPACE] || null;
+}
+
+function persistenceError(name, message, details = {}) {
+    const error = new Error(message);
+    error.name = name;
+    Object.assign(error, details);
+    return error;
+}
+
+/**
+ * Persist the current chat immediately and verify the exact initiating chat on disk.
+ * A readable mismatch and an unavailable readback are intentionally different:
+ * - mismatch: we have authoritative evidence the requested draft is not on disk;
+ * - unknown: the save may have succeeded, so rollback would itself risk data loss.
+ */
+export async function persistChatDataVerified(target, verifyPersisted) {
+    if (!target?.chatId) throw new Error("Missing persistence target.");
+    if (typeof verifyPersisted !== "function") throw new Error("Missing persistence verification predicate.");
+
+    let currentTarget = null;
+    try { currentTarget = captureChatPersistenceTarget(); } catch { /* no active chat */ }
+    if (!samePersistenceTarget(target, currentTarget) || currentTarget?.dataRef !== target.dataRef) {
+        throw persistenceError("MLStaleChatError", "The initiating chat changed before Memory Loom could persist this mutation.");
+    }
+
+    const ctx = getContext();
+    let saveDispatchError = null;
+    try {
+        await ctx?.saveMetadata?.();
+    } catch (error) {
+        // Still attempt exact-chat readback. A transport exception is not enough
+        // to prove whether the host wrote before the connection failed.
+        saveDispatchError = error;
+    }
+
+    let lastReadError = null;
+    let lastPersisted = null;
+    let readable = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const persisted = await readPersistedMlData(target);
+            readable = true;
+            lastPersisted = persisted;
+            if (verifyPersisted(persisted)) return true;
+        } catch (error) {
+            lastReadError = error;
+        }
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 80 * (attempt + 1)));
+    }
+
+    if (readable) {
+        throw persistenceError(
+            "MLPersistenceMismatchError",
+            "The saved chat was readable but did not contain the expected Memory Loom state.",
+            { persisted: lastPersisted },
+        );
+    }
+    throw persistenceError(
+        "MLPersistenceUnknownError",
+        "Memory Loom sent the save, but the initiating chat could not be read back to verify its final state.",
+        { cause: lastReadError || saveDispatchError || null, saveDispatchError },
+    );
+}
+
+/**
+ * Synchronous mutation + durable native-save/readback receipt, serialized per chat.
+ *
+ * Crucial rule: an unavailable readback is UNKNOWN, not a failed write. We leave
+ * the optimistic live state in place and never issue a compensating save. A full
+ * in-memory rollback is allowed only when a successful read proves that disk still
+ * exactly matches the pre-transaction snapshot. This prevents an older receipt
+ * from erasing a newer confirmed mutation.
+ */
+export async function runDurableChatTransaction(commit, verifyPersisted) {
+    const target = captureChatPersistenceTarget();
+    const data = target.dataRef;
+
+    return enqueueDurableMutation(target, async () => {
+        let currentTarget = null;
+        try { currentTarget = captureChatPersistenceTarget(); } catch { /* no active chat */ }
+        if (!samePersistenceTarget(target, currentTarget) || currentTarget?.dataRef !== data) {
+            throw persistenceError("MLStaleChatError", "The initiating chat changed before the queued Memory Loom mutation could begin.");
+        }
+
+        const before = structuredClone(data);
+        let result;
+        let optimistic;
+        try {
+            result = commit();
+            optimistic = structuredClone(data);
+        } catch (error) {
+            replaceObjectContents(data, before);
+            // CRUD helpers may already have queued a debounced save. Leaving the
+            // restored object live makes any such later host save harmless.
+            throw error;
+        }
+
+        try {
+            await persistChatDataVerified(target, verifyPersisted);
+            return result;
+        } catch (error) {
+            if (error?.name === "MLPersistenceMismatchError" && persistedStateMatchesSnapshot(error.persisted, before)) {
+                // Disk positively proves that this mutation did not land. Restore
+                // only the initiating live object; do NOT enqueue a compensating
+                // save because disk is already the verified pre-operation state.
+                let activeTarget = null;
+                try { activeTarget = captureChatPersistenceTarget(); } catch { /* no chat */ }
+                if (samePersistenceTarget(target, activeTarget) && activeTarget?.dataRef === data
+                    && persistedStateMatchesSnapshot(data, optimistic)) {
+                    replaceObjectContents(data, before);
+                    error.name = "MLPersistenceError";
+                    error.message = "Memory Loom could not persist the requested change; the verified pre-operation state was restored.";
+                } else {
+                    // Another live mutation happened after this transaction began.
+                    // Never erase it with a full-object rollback.
+                    error.name = "MLPersistenceConflictError";
+                    error.message = "Memory Loom could not verify this save and detected newer live changes. No rollback was applied.";
+                }
+            } else if (error?.name === "MLPersistenceMismatchError") {
+                // A readable but different state may contain another valid writer.
+                // Never overwrite it with our stale snapshot.
+                error.name = "MLPersistenceConflictError";
+                error.message = "The initiating chat changed on disk while Memory Loom was verifying the save. No rollback was written.";
+            }
+            // MLPersistenceUnknownError is intentionally propagated untouched.
+            // The save may have succeeded; rolling back would be destructive.
+            throw error;
+        }
+    });
 }
 
 /** Group synchronous data mutations; roll back in-memory state if any step fails.

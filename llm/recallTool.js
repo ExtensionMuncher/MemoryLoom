@@ -25,7 +25,7 @@
 
 import { isEnabled, getSetting } from "../settings.js";
 import { getCollectionId } from "../embed/embedder.js";
-import { queryCollection, buildVectorSettings } from "../embed/retriever.js";
+import { queryCollection, buildVectorSettings, mapVectorResultsToEntries } from "../embed/retriever.js";
 import { getEntries } from "../data/storage.js";
 import { formatMemoriesAsBlocks } from "../inject/promptInjector.js";
 import { resolveCanonicalCharacter } from "../data/folders.js";
@@ -105,12 +105,12 @@ async function searchCoreMemories(query, characterFilter) {
     if (collectionId) {
         const raw = await queryCollection(collectionId, q, Math.max(limit * 3, 10), threshold, buildVectorSettings());
         assertChat();
-        if (raw?.hashes?.length) {
-            for (let i = 0; i < raw.hashes.length; i++) {
-                const entry = allEntries.find(e => e.vectorHash === raw.hashes[i]);
-                if (entry) hits.push({ entry, score: raw.metadata?.[i]?.score || 0 });
-            }
-        }
+        // Only metadata rows passed ST's threshold. `hashes` is the raw top-K
+        // ranking and must never be promoted into a recall hit on its own.
+        hits = mapVectorResultsToEntries(raw, {
+            threshold,
+            entries: Object.fromEntries(allEntries.map(entry => [entry.id, entry])),
+        });
         dlog(`Recall tool: ${hits.length} vector hit(s) at threshold ${threshold}`);
     }
 

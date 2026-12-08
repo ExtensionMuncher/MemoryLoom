@@ -57,6 +57,32 @@ export async function initSettings() {
         delete merged.memoryWriting.sceneEvidenceMaxChars;
         console.log("[ML] Removed obsolete sceneEvidenceMaxChars setting; scene evidence is now always verbatim.");
     }
+
+    // v0.1.48 replaces the temporary chat-LLM "reranker" with a real rerank
+    // service configuration (compatible /rerank, TEI, or Ollama Qwen3 rank).
+    // An old Connection Manager profile cannot be translated into a rerank
+    // endpoint safely, so remove that obsolete role. If the old LLM reranker
+    // was enabled, disable it once and require explicit service setup instead
+    // of silently sending memory excerpts to a guessed URL.
+    const oldRerankerProfile = current?.connections?.rerankerLLM;
+    const oldRerankConfig = current?.vectorization?.rerank || {};
+    const hadServiceConfig = Object.prototype.hasOwnProperty.call(oldRerankConfig, "provider")
+        || Object.prototype.hasOwnProperty.call(oldRerankConfig, "url")
+        || Object.prototype.hasOwnProperty.call(oldRerankConfig, "transport");
+    if (merged?.connections && Object.prototype.hasOwnProperty.call(merged.connections, "rerankerLLM")) {
+        delete merged.connections.rerankerLLM;
+    }
+    if (!hadServiceConfig && (oldRerankerProfile || oldRerankConfig?.enabled === true || current?.vectorization?.raw?.rerank === true)) {
+        if (merged?.vectorization?.rerank) merged.vectorization.rerank.enabled = false;
+        console.log("[ML] Replaced legacy LLM reranker with dedicated rerank-service setup; reranking disabled until the endpoint is configured.");
+    }
+    if (merged?.vectorization?.rerank) {
+        // Remove fields that only made sense for the temporary prompt-based LLM
+        // reranker. Keeping them in exports would imply they still do something.
+        delete merged.vectorization.rerank.contextDepth;
+        delete merged.vectorization.rerank.maxResponseTokens;
+        delete merged.vectorization.rerank.maxPromptChars;
+    }
     storageSaveAllSettings(merged);
 
     console.log("[ML] Settings initialized");
@@ -224,7 +250,7 @@ export async function exportAllData(chatData) {
     const data = {
         settings: getSettings(),
         chatData: chatData,
-        version: "0.1.45",
+        version: "0.1.52",
         exportedAt: new Date().toISOString(),
     };
     return JSON.stringify(data, null, 2);
@@ -270,6 +296,7 @@ export async function importAllData(jsonString, options = {}) {
                 if (!Number.isFinite(live) || !Number.isFinite(baseline) || live < 0 || baseline < 0 || baseline > live) throw new Error("Invalid sidecar pause cadence");
             }
             if (cd.lastSidecarRun !== undefined && cd.lastSidecarRun !== null && !object(cd.lastSidecarRun)) throw new Error("Invalid last sidecar run");
+            if (cd.lastScanUndoReceipt !== undefined && cd.lastScanUndoReceipt !== null && !object(cd.lastScanUndoReceipt)) throw new Error("Invalid undo receipt");
         }
         const target = cd ? getChatData() : null;
         const next = target ? (dataMode === "replace" ? emptyChatData() : structuredClone(target)) : null;
@@ -278,7 +305,19 @@ export async function importAllData(jsonString, options = {}) {
                 const incoming = normalizeMap(cd[key]);
                 next[key] = dataMode === "replace" ? incoming : mergeById(next[key], incoming);
             }
-            for (const key of ["folders", "scenes"]) if (cd[key] !== undefined) next[key] = dataMode === "replace" ? cd[key] : mergeArrayById(next[key], cd[key]);
+            if (cd.folders !== undefined) next.folders = dataMode === "replace" ? structuredClone(cd.folders) : mergeArrayById(next.folders, structuredClone(cd.folders));
+            if (cd.scenes !== undefined) {
+                // Import/replacement is a source-state mutation even when an imported
+                // scene reuses the same ID/range. Give every imported scene a fresh
+                // revision so any in-flight writer bound to the pre-import source
+                // fails closed instead of overwriting the replacement.
+                const importedScenes = structuredClone(cd.scenes).map(scene => ({
+                    ...scene,
+                    sourceRevision: `mlsr_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+                }));
+                next.scenes = dataMode === "replace" ? importedScenes : mergeArrayById(next.scenes, importedScenes);
+                next.lastScanUndoReceipt = null;
+            }
             if (cd.pendingEntries !== undefined) next.pendingEntries = dataMode === "replace" ? normalizePendingEntries(cd.pendingEntries) : mergePendingEntries(next.pendingEntries, cd.pendingEntries);
             if (cd.pendingChainProposals !== undefined) next.pendingChainProposals = Array.isArray(cd.pendingChainProposals) ? structuredClone(cd.pendingChainProposals) : [];
             if (cd.chainBatches !== undefined) next.chainBatches = Array.isArray(cd.chainBatches) ? structuredClone(cd.chainBatches) : [];
@@ -398,6 +437,9 @@ function importChatMetaFields(source, target, mode) {
             };
     }
     if (source.lastSidecarRun !== undefined) target.lastSidecarRun = source.lastSidecarRun === null ? null : structuredClone(source.lastSidecarRun);
+    // Undo receipts are deliberately not imported: they are bound to the exact
+    // originating chat file and exact pre-import scene revision.
+    if (replace) target.lastScanUndoReceipt = null;
 }
 
 /** Clean per-chat baseline used by a true Replace import. */
@@ -418,6 +460,7 @@ function emptyChatData() {
         stickiness: {},
         cooldowns: {},
         worldScale: "",
+        lastScanUndoReceipt: null,
     };
 }
 

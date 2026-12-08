@@ -79,6 +79,29 @@ export function generateEntryId() {
     return `ml_entry_${ts}_${rand}`;
 }
 
+/**
+ * Revision token for a world fact as seen by the world writer. Deliberately
+ * excludes vectorHash/updatedAt so embedding maintenance cannot invalidate a
+ * pending review; it covers the semantic fields the writer reconciles against.
+ */
+export function getWorldUpdateRevision(entry) {
+    if (!entry?.id) return "";
+    const payload = JSON.stringify([
+        entry.id,
+        entry.title || "",
+        entry.content || "",
+        entry.category || "",
+        entry.worldEvent === true,
+        entry.status || "",
+    ]);
+    let hash = 5381;
+    for (let i = 0; i < payload.length; i++) {
+        hash = ((hash << 5) + hash) + payload.charCodeAt(i);
+        hash |= 0;
+    }
+    return `mlwr_${Math.abs(hash)}`;
+}
+
 // ─── CRUD Operations ──────────────────────────────────────
 
 /**

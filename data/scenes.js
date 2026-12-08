@@ -14,9 +14,9 @@
  */
 
 
-import { getScenes, saveScenes, getOpenSceneId, saveOpenSceneId, getConsolidations as getConsolidationsForScenes, getPendingEntries, savePendingEntries, runChatTransaction } from "./storage.js";
+import { getScenes, saveScenes, getOpenSceneId, saveOpenSceneId, getConsolidations as getConsolidationsForScenes, getPendingEntries, savePendingEntries, getChatData, persistChatData, captureChatPersistenceTarget, runDurableChatTransaction } from "./storage.js";
 import { getAllEntries, deleteEntry } from "./entries.js";
-import { deleteEntryVector } from "../embed/embedder.js";
+import { captureVectorDeletionContext, deleteEntryVector } from "../embed/embedder.js";
 import { getSetting, setSetting } from "../settings.js";
 
 // ─── ID Generation ────────────────────────────────────────
@@ -30,6 +30,11 @@ import { getSetting, setSetting } from "../settings.js";
  */
 export function generateSceneId(messageStart) {
     return `ml_scene_${messageStart}`;
+}
+
+/** Fresh identity for the exact source represented by a scene record. */
+export function generateSceneSourceRevision() {
+    return `mlsr_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 // ─── Scene CRUD ───────────────────────────────────────────
@@ -78,6 +83,7 @@ export function createScene(messageStart) {
             updatedAt: Date.now(),
         },
         consolidatedInto: null,
+        sourceRevision: generateSceneSourceRevision(),
         createdAt: Date.now(),
     };
 
@@ -118,6 +124,7 @@ export function closeScene(sceneId, messageEnd) {
 
     scene.status = "closed";
     scene.messageEnd = messageEnd;
+    scene.sourceRevision = generateSceneSourceRevision();
     saveScenes(scenes);
     saveOpenSceneId(null);
 
@@ -139,6 +146,7 @@ function closeSceneSilent(sceneId) {
 
     scene.status = "closed";
     scene.messageEnd = scene.messageStart; // Mark same start/end to indicate orphaned
+    scene.sourceRevision = generateSceneSourceRevision();
     saveScenes(scenes);
     saveOpenSceneId(null);
     return scene;
@@ -169,6 +177,18 @@ export function getOpenScene() {
 export function getScene(id) {
     const scenes = getScenes();
     return scenes.find(s => s.id === id);
+}
+
+/** Ensure legacy/imported scenes have an explicit source-revision identity. */
+export function ensureSceneSourceRevision(sceneId) {
+    const scenes = getScenes();
+    const scene = scenes.find(s => s.id === sceneId);
+    if (!scene) return null;
+    if (!scene.sourceRevision) {
+        scene.sourceRevision = generateSceneSourceRevision();
+        saveScenes(scenes);
+    }
+    return scene;
 }
 
 /**
@@ -372,81 +392,127 @@ export function initSceneCounter() {
 
 // ─── Undo Last Scan ───────────────────────────────────────
 
-/**
- * Track the last closed scene for undo functionality.
- * Stored in extension settings (not in the scenes array) so it survives reloads.
- */
-let _lastClosedSceneId = null;
-let _batchScanPerformed = false;
+function targetIdentity(target) {
+    return {
+        kind: target.kind,
+        chatId: target.chatId,
+        groupId: target.groupId || null,
+        characterId: target.characterId ?? null,
+    };
+}
+
+function sameTargetIdentity(receipt, target) {
+    return Boolean(receipt && target
+        && receipt.chatId === target.chatId
+        && receipt.kind === target.kind
+        && (receipt.groupId || null) === (target.groupId || null)
+        && (receipt.characterId ?? null) === (target.characterId ?? null));
+}
+
+function sceneMatchesUndoReceipt(scene, receipt) {
+    if (!scene || !receipt) return false;
+    return scene.id === receipt.sceneId
+        && Number(scene.messageStart) === Number(receipt.messageStart)
+        && Number(scene.messageEnd) === Number(receipt.messageEnd)
+        && String(scene.sourceRevision || "") === String(receipt.sourceRevision || "")
+        && Number(scene.createdAt || 0) === Number(receipt.createdAt || 0);
+}
 
 /**
- * Record the most recently closed scene.
- * Called automatically by closeScene().
- *
- * @param {string} sceneId
+ * Record a chat-scoped receipt for the exact closed scene. Unlike the legacy
+ * global scene ID, this survives reload without being capable of resolving
+ * against a different chat that happens to have the same start index.
  */
 export function recordLastClosedScene(sceneId) {
-    _lastClosedSceneId = sceneId;
-    setSetting("scan.lastClosedSceneId", sceneId);  // persist so undo survives reload
+    const scene = getScene(sceneId);
+    if (!scene) return false;
+    const target = captureChatPersistenceTarget();
+    const data = getChatData();
+    data.lastScanUndoReceipt = {
+        ...targetIdentity(target),
+        sceneId: scene.id,
+        messageStart: scene.messageStart,
+        messageEnd: scene.messageEnd,
+        sourceRevision: scene.sourceRevision || "",
+        createdAt: scene.createdAt || 0,
+        recordedAt: Date.now(),
+    };
+    // Old <=0.1.48 global markers are deliberately made non-authoritative.
+    setSetting("scan.lastClosedSceneId", null);
+    persistChatData();
+    return true;
 }
 
-/**
- * Mark that a batch scan has been performed.
- * After a batch scan, Undo Last Scan is disabled.
- */
+/** Batch scans are not represented by a single reversible scene receipt. */
 export function markBatchScanPerformed() {
-    _batchScanPerformed = true;
+    const data = getChatData();
+    data.lastScanUndoReceipt = null;
+    setSetting("scan.lastClosedSceneId", null);
+    persistChatData();
 }
 
-/**
- * Check if undo is available.
- * @returns {{available: boolean, reason: string, sceneId: string|null}}
- */
+/** Check whether the CURRENT chat still owns the exact scene recorded by undo. */
 export function getUndoStatus() {
-    // Restore persisted marker if the in-memory one was cleared by a page reload
-    if (!_lastClosedSceneId) {
-        const persisted = getSetting("scan.lastClosedSceneId", null);
-        if (persisted) _lastClosedSceneId = persisted;
+    // Never honor a <=0.1.48 unscoped global marker.
+    if (getSetting("scan.lastClosedSceneId", null)) setSetting("scan.lastClosedSceneId", null);
+    const receipt = getChatData().lastScanUndoReceipt || null;
+    if (!receipt) return { available: false, reason: "No scan to undo", sceneId: null };
+
+    let target;
+    try { target = captureChatPersistenceTarget(); } catch {
+        return { available: false, reason: "No active chat", sceneId: null };
     }
-    if (_batchScanPerformed) {
-        return { available: false, reason: "Cannot undo a batch scan", sceneId: null };
+    if (!sameTargetIdentity(receipt, target)) {
+        return { available: false, reason: "The last scan belongs to a different chat", sceneId: null };
     }
-    if (!_lastClosedSceneId) {
-        return { available: false, reason: "No scan to undo", sceneId: null };
+    const scene = getScene(receipt.sceneId);
+    if (!sceneMatchesUndoReceipt(scene, receipt)) {
+        return { available: false, reason: "The scanned scene has changed since the undo receipt was created", sceneId: null };
     }
-    return { available: true, reason: "", sceneId: _lastClosedSceneId };
+    return { available: true, reason: "", sceneId: receipt.sceneId, receipt };
 }
 
 /**
- * Undo the last scan: removes the last closed scene AND every memory entry
- * (committed or pending) that scan generated. Previously this only deleted the
- * scene record and left all the generated memories behind — a broken "undo".
- * The marker is persisted in storage so it survives a page reload.
- * @returns {boolean} True if undone
+ * Undo the last scan only when the current chat still contains the exact scene
+ * captured by the receipt, and acknowledge success only after disk readback.
  */
-export function undoLastScan() {
+export async function undoLastScan() {
     const status = getUndoStatus();
     if (!status.available) return false;
     const sceneId = status.sceneId;
-
+    const receipt = status.receipt;
     const removedEntries = [];
-    const result = runChatTransaction(() => {
+    const vectorContext = captureVectorDeletionContext();
+
+    const result = await runDurableChatTransaction(() => {
+        const currentStatus = getUndoStatus();
+        if (!currentStatus.available || !sceneMatchesUndoReceipt(getScene(sceneId), receipt)) {
+            throw new Error("Undo receipt became stale before the scan could be removed.");
+        }
         for (const entry of getAllEntries()) {
             if (entry.sceneId !== sceneId) continue;
-            removedEntries.push(entry);
+            removedEntries.push(structuredClone(entry));
             if (!deleteEntry(entry.id)) throw new Error(`Could not remove generated memory ${entry.id}.`);
         }
         const pending = getPendingEntries() || [];
         const keep = pending.filter(p => p.sceneId !== sceneId);
-        if (keep.length !== pending.length) savePendingEntries(keep);
+        if (keep.length !== pending.length) savePendingEntries(keep.length ? keep : null);
         const deleted = deleteScene(sceneId);
+        getChatData().lastScanUndoReceipt = null;
         return { deleted, removed: removedEntries.length };
+    }, persisted => {
+        if (!persisted) return false;
+        const sceneGone = !(persisted.scenes || []).some(scene => scene?.id === sceneId && String(scene?.sourceRevision || "") === String(receipt.sourceRevision || ""));
+        const entriesGone = !Object.values(persisted.entries || {}).some(entry => entry?.sceneId === sceneId);
+        const pending = persisted.pendingEntries ? (Array.isArray(persisted.pendingEntries) ? persisted.pendingEntries : Object.values(persisted.pendingEntries)) : [];
+        const pendingGone = !pending.some(entry => entry?.sceneId === sceneId);
+        return sceneGone && entriesGone && pendingGone && !persisted.lastScanUndoReceipt;
     });
+
     for (const entry of removedEntries) {
-        deleteEntryVector(entry).catch(err => console.warn("[ML] Undo: vector delete failed:", err));
+        await deleteEntryVector(entry, vectorContext).catch(err => console.warn("[ML] Undo: vector delete failed:", err));
     }
-    _lastClosedSceneId = null;
-    setSetting("scan.lastClosedSceneId", null);
     console.log(`[ML] Undid last scan: scene ${sceneId}, removed ${result.removed} committed + cleared pending`);
     return result.deleted || result.removed > 0;
 }
+

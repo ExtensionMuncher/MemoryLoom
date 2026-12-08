@@ -2,10 +2,10 @@ import { captureChatGuard } from "../lib/chatGuard.js";
 /** ui/home.js — Home tab */
 import { isEnabled, isSidecarPaused, setSidecarPaused, getSetting } from "../settings.js";
 import { renderHomeHeader, getProcessingStatus, showPanelLoading, hidePanelLoading, setProcessingStatus } from "./panel.js";
-import { getPendingEntries, savePendingEntries, getOpenSceneId, getScenes, runChatTransaction, getMessageCounter, getSidecarPauseCadence } from "../data/storage.js";
-import { getEntry, createEntry, deleteEntry, updateEntry } from "../data/entries.js";
+import { getPendingEntries, savePendingEntries, getOpenSceneId, getScenes, runChatTransaction, runDurableChatTransaction, getMessageCounter, getSidecarPauseCadence } from "../data/storage.js";
+import { getEntry, createEntry, deleteEntry, updateEntry, getWorldUpdateRevision } from "../data/entries.js";
 import { addMemoryToChain, applyWriterChainActions, getChain } from "../data/chains.js";
-import { addSuppression } from "../data/suppression.js";
+import { addSuppression, isEffectivelySuppressed } from "../data/suppression.js";
 import { chat } from "../../../../../script.js";
 import { narrativeMessages } from "../lib/chatMessages.js";
 
@@ -54,11 +54,50 @@ function validatePendingRelationships(entry, supersedes) {
     }
 }
 
+function worldUpdateConflict(message) {
+    const error = new Error(message);
+    error.name = "MLWorldUpdateConflictError";
+    return error;
+}
+
+function resolveWorldUpdateTarget(entry) {
+    if (!entry?.updateTargetId) return null;
+    if (!entry.updateTargetRevision) {
+        throw worldUpdateConflict("This World Update predates revision tracking. Regenerate it before committing so it cannot overwrite a newer fact.");
+    }
+    const target = getEntry(entry.updateTargetId);
+    if (!target || target.category !== "world" || isEffectivelySuppressed(target)) {
+        throw worldUpdateConflict("The world fact this update was generated from is missing or no longer eligible. The pending update was kept for review.");
+    }
+    const currentRevision = getWorldUpdateRevision(target);
+    if (currentRevision !== entry.updateTargetRevision) {
+        throw worldUpdateConflict("The world fact changed after this update was generated. The older pending update was kept instead of overwriting the newer edit.");
+    }
+    return target;
+}
+
+function applyWorldTargetMetadata(clean, target) {
+    if (!target) return;
+    clean.folderId = target.folderId || clean.folderId || "";
+    clean.tags = [...new Set([...(target.tags || []), ...(clean.tags || [])])];
+    clean.status = target.status || "active";
+    clean.important = target.important === true;
+    clean.stickiness = target.stickiness || 0;
+    clean.cooldown = target.cooldown || 0;
+    clean.excludeFromConsolidation = target.excludeFromConsolidation === true;
+    clean.consolidationId = target.consolidationId || null;
+    clean.consolidatedSourceOf = target.consolidatedSourceOf || null;
+    clean.consolidationReleased = target.consolidationReleased === true;
+    clean.suppressions = Array.isArray(target.suppressions) ? structuredClone(target.suppressions) : [];
+}
+
 /** Create one committed record inside an already-open chat transaction. */
 function createCommittedRecord(e, oldWorldTargets) {
-    // Committing means the entry becomes live, so force status to "active".
-    // World pending entries carry status:"pending" from the writer.
-    const clean = Object.assign({}, e, { status: "active" });
+    const updateTarget = resolveWorldUpdateTarget(e);
+    // New memories become active. A world revision preserves deliberate target
+    // metadata such as pin/priority/folder state rather than resetting it.
+    const clean = Object.assign({}, e, { status: updateTarget?.status || "active" });
+    applyWorldTargetMetadata(clean, updateTarget);
     const chainActions = getPendingChainActions(clean);
     const supersedes = getApprovedSupersedes(clean);
     validatePendingRelationships(clean, supersedes);
@@ -67,9 +106,10 @@ function createCommittedRecord(e, oldWorldTargets) {
     delete clean.batchChainScanId;
     delete clean.supersedes;
     delete clean.approvedSupersedes;
-    const updateTarget = clean.updateTargetId ? getEntry(clean.updateTargetId) : null;
     delete clean.updateTargetId;
+    delete clean.updateTargetRevision;
     const next = createEntry(clean);
+    if (updateTarget?.createdAt) next.createdAt = updateTarget.createdAt;
     if (!next) throw new Error(`Memory entry creation returned no result for "${e?.title || "Untitled"}".`);
     if (updateTarget) {
         oldWorldTargets.push(updateTarget);
@@ -88,28 +128,44 @@ function createCommittedRecord(e, oldWorldTargets) {
 }
 
 /** Atomically commit one pending entry and remove its review card. */
-function commitPendingEntry(e) {
+async function commitPendingEntry(e) {
     const oldWorldTargets = [];
-    const created = runChatTransaction(() => {
+    const vectorContext = captureVectorDeletionContext();
+    let createdId = null;
+    const pendingKey = pendingFingerprint(e);
+    const created = await runDurableChatTransaction(() => {
         if (findPendingIndex(e) < 0) throw new Error("Pending memory changed before it could be committed.");
         const next = createCommittedRecord(e, oldWorldTargets);
+        createdId = next.id;
         if (!removePending(e)) throw new Error("Committed memory could not be removed from the pending queue.");
         return next;
+    }, persisted => {
+        if (!persisted?.entries?.[createdId]) return false;
+        const pending = pendingList(persisted.pendingEntries);
+        return !pending.some(item => pendingFingerprint(item) === pendingKey);
     });
-    cleanupSupersededWorldVectors(oldWorldTargets);
+    cleanupSupersededWorldVectors(oldWorldTargets, vectorContext);
     return created;
 }
 
-function cleanupSupersededWorldVectors(entries) {
+function cleanupSupersededWorldVectors(entries, vectorContext = null) {
     for (const entry of entries) {
-        deleteEntryVector(entry).catch(err => console.warn("[ML] World update: old vector delete failed:", err));
+        deleteEntryVector(entry, vectorContext).catch(err => console.warn("[ML] World update: old vector delete failed:", err));
     }
 }
-import { embedEntry, deleteEntryVector } from "../embed/embedder.js";
+import { embedEntry, captureVectorDeletionContext, deleteEntryVector } from "../embed/embedder.js";
 import { autoTagEntry, entryNeedsAutoTags } from "../llm/autoTag.js";
 import { regenerateEntry, generateMemoryEntries, runWriterFlow } from "../llm/writer.js";
 import { iconSvg } from "../lib/icons.js";
 const NS = ".ml-home";
+
+function isPersistenceUncertain(error) {
+    return error?.name === "MLPersistenceUnknownError" || error?.name === "MLPersistenceConflictError";
+}
+
+function persistenceUncertainMessage(actionLabel) {
+    return `${actionLabel} was sent, but Memory Loom could not safely verify the final on-disk state. No rollback or compensating save was performed. Reload this chat before retrying the same action.`;
+}
 
 // ─── Sidecar Cadence Display ─────────────────────────────
 
@@ -188,6 +244,7 @@ function pendingFingerprint(entry) {
         entry.sceneId || "",
         entry.category || "character",
         entry.updateTargetId || "",
+        entry.updateTargetRevision || "",
         entry.title || "",
         entry.datetime || "",
         entry.content || "",
@@ -222,7 +279,31 @@ function discardPendingSnapshot(snapshot) {
     return removed;
 }
 
-function commitPendingSnapshot(snapshot, options = {}) {
+/** Durably discard a reviewed snapshot. Destructive acknowledgement is withheld
+ * until the exact initiating chat no longer contains any of those review cards. */
+async function discardPendingSnapshotDurable(snapshot, options = {}) {
+    const candidates = pendingList(snapshot);
+    const assertCurrent = options.assertCurrent || (() => {});
+    if (!candidates.length) return 0;
+
+    const current = [...pendingList()];
+    const resolved = [];
+    for (const candidate of candidates) {
+        const index = findPendingIndex(candidate, current);
+        if (index < 0) throw new Error(`Pending memory changed before discard: "${candidate?.title || "Untitled"}".`);
+        resolved.push(current[index]);
+        current.splice(index, 1);
+    }
+    const discardedKeys = new Set(resolved.map(pendingFingerprint));
+    return runDurableChatTransaction(() => {
+        assertCurrent();
+        const removed = discardPendingSnapshot(resolved);
+        if (removed !== resolved.length) throw new Error(`Discard removed ${removed}/${resolved.length} pending cards; transaction rolled back.`);
+        return removed;
+    }, persisted => !pendingList(persisted?.pendingEntries).some(item => discardedKeys.has(pendingFingerprint(item))));
+}
+
+async function commitPendingSnapshot(snapshot, options = {}) {
     const candidates = pendingList(snapshot);
     const assertCurrent = options.assertCurrent || (() => {});
     const onProgress = options.onProgress || (() => {});
@@ -243,21 +324,30 @@ function commitPendingSnapshot(snapshot, options = {}) {
     }
 
     const oldWorldTargets = [];
-    const created = runChatTransaction(() => {
+    const vectorContext = captureVectorDeletionContext();
+    const createdIds = [];
+    const pendingKeys = new Set(resolved.map(pendingFingerprint));
+    const created = await runDurableChatTransaction(() => {
         assertCurrent();
         const committedEntries = [];
         for (let index = 0; index < resolved.length; index++) {
             onProgress(index, resolved.length, resolved[index]);
-            committedEntries.push(createCommittedRecord(resolved[index], oldWorldTargets));
+            const next = createCommittedRecord(resolved[index], oldWorldTargets);
+            committedEntries.push(next);
+            createdIds.push(next.id);
         }
         const removed = discardPendingSnapshot(resolved);
         if (removed !== resolved.length) {
             throw new Error(`Commit All removed ${removed}/${resolved.length} pending cards; transaction rolled back.`);
         }
         return committedEntries;
+    }, persisted => {
+        if (!persisted) return false;
+        if (createdIds.some(id => !persisted.entries?.[id])) return false;
+        return !pendingList(persisted.pendingEntries).some(item => pendingKeys.has(pendingFingerprint(item)));
     });
 
-    cleanupSupersededWorldVectors(oldWorldTargets);
+    cleanupSupersededWorldVectors(oldWorldTargets, vectorContext);
     return { committed: created.length, failed: 0, skipped: 0, total: candidates.length, created };
 }
 
@@ -482,7 +572,7 @@ function renderPendingSection($pane) {
             }
             // This is one synchronous transaction: either every reviewed card is
             // committed and removed, or the entire queue is restored.
-            committedResult = commitPendingSnapshot(snapshot, {
+            committedResult = await commitPendingSnapshot(snapshot, {
                 assertCurrent,
                 onProgress(index, total) {
                     $button.text(`${index + 1}/${total}`);
@@ -521,9 +611,16 @@ function renderPendingSection($pane) {
                     : "The memories were committed, but optional preparation did not finish. You can Auto-Tag or Re-embed them later.", "Memory Loom");
             } else {
                 console.error("[ML] Commit all failed:", error);
-                toastr?.error?.(error?.name === "MLStaleChatError"
-                    ? "Commit all was cancelled because the active chat changed."
-                    : "Could not commit pending memories. All reviewed cards remain pending.", "Memory Loom");
+                if (isPersistenceUncertain(error)) {
+                    toastr?.warning?.(persistenceUncertainMessage("Commit all"), "Memory Loom");
+                    try { assertCurrent(); renderHomeTab($pane); } catch { /* new chat owns its own UI */ }
+                } else {
+                    toastr?.error?.(error?.name === "MLStaleChatError"
+                        ? "Commit all was cancelled because the active chat changed."
+                        : error?.name === "MLWorldUpdateConflictError"
+                            ? error.message
+                            : "Could not durably commit pending memories. The verified pre-operation state remains in place.", "Memory Loom");
+                }
             }
         } finally {
             hidePanelLoading();
@@ -543,13 +640,21 @@ function renderPendingSection($pane) {
         try {
             if (!await popup("Discard all pending entries?")) return;
             assertCurrent();
-            const removed = discardPendingSnapshot(snapshot);
+            const removed = await discardPendingSnapshotDurable(snapshot, { assertCurrent });
+            assertCurrent();
             renderHomeTab($pane);
             toastr?.success?.(`Discarded ${removed} pending ${removed === 1 ? "entry" : "entries"}.`, "Memory Loom");
             await maybeRunPostBatchChainScan();
         } catch (error) {
             console.error("[ML] Discard all failed:", error);
-            toastr?.error?.("Could not discard pending memories. Check the console.", "Memory Loom");
+            if (isPersistenceUncertain(error)) {
+                toastr?.warning?.(persistenceUncertainMessage("Discard all"), "Memory Loom");
+                try { assertCurrent(); renderHomeTab($pane); } catch { /* new chat owns its own UI */ }
+            } else {
+                toastr?.error?.(error?.name === "MLStaleChatError"
+                    ? "Discard all was cancelled because the active chat changed."
+                    : "Could not durably discard pending memories. The verified pre-operation state remains in place.", "Memory Loom");
+            }
         } finally {
             $button.prop("disabled", false);
         }
@@ -611,7 +716,7 @@ function renderCard(entry,i,$pane) {
         try {
             assertChat();
             if (plist[i] !== entry) return;
-            created = commitPendingEntry(entry);
+            created = await commitPendingEntry(entry);
             const prepMessage = "Preparing committed memory…";
             showPanelLoading(prepMessage);
             setProcessingStatus(prepMessage);
@@ -632,8 +737,17 @@ function renderCard(entry,i,$pane) {
                     : "The memory was committed, but optional preparation did not finish.", "Memory Loom");
             } else {
                 console.error("[ML] Commit failed:", err);
-                toastr?.error?.("Commit failed. The review card remains pending.", "Memory Loom");
-                $btn.prop("disabled", false).text("Commit");
+                if (isPersistenceUncertain(err)) {
+                    toastr?.warning?.(persistenceUncertainMessage("Commit"), "Memory Loom");
+                    try { assertChat(); renderHomeTab($pane); } catch { /* new chat owns its own UI */ }
+                } else {
+                    toastr?.error?.(err?.name === "MLWorldUpdateConflictError"
+                        ? err.message
+                        : err?.name === "MLStaleChatError"
+                            ? "Commit was cancelled because the active chat changed."
+                            : "Commit failed. The verified pre-operation review state remains pending.", "Memory Loom");
+                    $btn.prop("disabled", false).text("Commit");
+                }
             }
         } finally {
             hidePanelLoading();
@@ -643,7 +757,30 @@ function renderCard(entry,i,$pane) {
             }
         }
     });
-    $(document).on("click"+NS,`#ml-pc-${i} .ml-do`,async()=>{const ok=await popup("Discard this entry?");if(!ok)return;assertChat();const plist=pendingList();if(i<0||i>=plist.length)return;if(plist[i]!==entry)return;removePending(entry);renderHomeTab($pane);await maybeRunPostBatchChainScan();});
+    $(document).on("click"+NS,`#ml-pc-${i} .ml-do`,async()=>{
+        const ok=await popup("Discard this entry?");
+        if(!ok)return;
+        assertChat();
+        const plist=pendingList();
+        if(i<0||i>=plist.length)return;
+        if(plist[i]!==entry)return;
+        try {
+            await discardPendingSnapshotDurable([entry], { assertCurrent: assertChat });
+            assertChat();
+            renderHomeTab($pane);
+            await maybeRunPostBatchChainScan();
+        } catch (error) {
+            console.error("[ML] Discard failed:", error);
+            if (isPersistenceUncertain(error)) {
+                toastr?.warning?.(persistenceUncertainMessage("Discard"), "Memory Loom");
+                try { assertChat(); renderHomeTab($pane); } catch { /* new chat owns its own UI */ }
+            } else {
+                toastr?.error?.(error?.name === "MLStaleChatError"
+                    ? "Discard was cancelled because the active chat changed."
+                    : "Could not durably discard the pending memory. The verified pre-operation review state remains pending.", "Memory Loom");
+            }
+        }
+    });
     $(document).on("click"+NS,`#ml-pc-${i} .ml-rt`,()=>{$(`#ml-rg-${i}`).toggleClass("open")});
     // Edit entry — replace static prose with editable fields inline
     $(document).on("click"+NS,`#ml-pc-${i} .ml-ee`,()=>{
@@ -725,7 +862,7 @@ function renderCard(entry,i,$pane) {
         const newEntry = await regenerateEntry(plist[i], guidance);
         assertChat();
         if (findPendingIndex(entry) < 0 || JSON.stringify(entry) !== snapshot) return;
-        if (newEntry) { if (plist[i].updateTargetId) newEntry.updateTargetId = plist[i].updateTargetId; if (plist[i].batchChainScanId) newEntry.batchChainScanId = plist[i].batchChainScanId; const current = pendingList(); const currentIndex = findPendingIndex(entry, current); if (currentIndex < 0) return; current[currentIndex] = newEntry; savePendingList(current); renderHomeTab($pane); toastr?.success?.("Entry regenerated."); }
+        if (newEntry) { if (plist[i].updateTargetId) { newEntry.updateTargetId = plist[i].updateTargetId; newEntry.updateTargetRevision = plist[i].updateTargetRevision || ""; } if (plist[i].batchChainScanId) newEntry.batchChainScanId = plist[i].batchChainScanId; const current = pendingList(); const currentIndex = findPendingIndex(entry, current); if (currentIndex < 0) return; current[currentIndex] = newEntry; savePendingList(current); renderHomeTab($pane); toastr?.success?.("Entry regenerated."); }
         else { toastr?.error?.("Regeneration failed. Check LLM connection."); }
     });
     $(document).on("click"+NS,`#ml-pc-${i} .ml-rs`,async ()=>{
